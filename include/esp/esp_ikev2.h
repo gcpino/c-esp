@@ -333,6 +333,7 @@ typedef struct {
     uint8_t            tx_frag_first_pl;
     uint8_t            tx_frag_next;       /**< Next 1-based fragment to emit (0 = none pending). */
     uint8_t            tx_frag_total;
+    uint8_t            tx_req_fragmented;  /**< 1 if active in-flight request is fragmented (for retransmit). */
     uint32_t           tx_frag_msg_id;
     size_t             tx_frag_plain_len;
     uint8_t            tx_frag_plain[ESP_IKE_MAX_MSG_SIZE];
@@ -347,6 +348,7 @@ typedef struct {
     uint16_t           rx_frag_off[ESP_IKE_MAX_FRAGS];
     uint16_t           rx_frag_len[ESP_IKE_MAX_FRAGS];
     uint8_t            rx_frag_buf[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t            scratch[ESP_IKE_MAX_MSG_SIZE]; /**< Shared scratch buffer to keep MCU task stacks small. */
 
     /* Counters for observability */
     uint32_t           rekey_count;

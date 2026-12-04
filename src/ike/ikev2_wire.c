@@ -393,10 +393,11 @@ void ikev2_emit_unencrypted_notify(uint64_t spi_i, uint64_t spi_r,
 void ikev2_cache_tx_request(esp_ike_ctx_t *ike, const uint8_t *buf, size_t len, uint64_t now_ns) {
     if (len <= sizeof(ike->last_tx_buf)) {
         memcpy(ike->last_tx_buf, buf, len);
-        ike->last_tx_len      = len;
-        ike->awaiting_reply   = 1u;
-        ike->retransmit_count = 0u;
-        ike->last_tx_ns       = now_ns;
+        ike->last_tx_len       = len;
+        ike->tx_req_fragmented = (ike->tx_frag_total > 1u) ? 1u : 0u;
+        ike->awaiting_reply    = 1u;
+        ike->retransmit_count  = 0u;
+        ike->last_tx_ns        = now_ns;
         ike->next_retransmit_ns = (now_ns > 0u && ike->retransmit_base_ns > 0u)
                                       ? (now_ns + ike->retransmit_base_ns)
                                       : 0u;
@@ -409,6 +410,11 @@ void ikev2_clear_tx_pending(esp_ike_ctx_t *ike, uint64_t now_ns) {
     ike->retransmit_count   = 0u;
     ike->next_retransmit_ns = 0u;
     ike->last_tx_len        = 0u;
+    ike->tx_req_fragmented  = 0u;
+    ike->tx_frag_next       = 0u;
+    ike->tx_frag_total      = 0u;
+    ike->tx_frag_plain_len  = 0u;
+    esp_secure_zero(ike->tx_frag_plain, sizeof(ike->tx_frag_plain));
     ike->last_rx_ns         = now_ns;
 }
 
@@ -607,13 +613,47 @@ esp_ike_err_t esp_ike_next_fragment(esp_ike_ctx_t *ike,
     }
 
     if (ike->tx_frag_next >= ike->tx_frag_total) {
-        ike->tx_frag_next  = 0u;
-        ike->tx_frag_total = 0u;
-        ike->tx_frag_plain_len = 0u;
-        esp_secure_zero(ike->tx_frag_plain, sizeof(ike->tx_frag_plain));
+        ike->tx_frag_next = 0u;
+        /* Keep tx_frag_plain while an in-flight request may still need retransmission. */
+        if (!ike->tx_req_fragmented) {
+            ike->tx_frag_total     = 0u;
+            ike->tx_frag_plain_len = 0u;
+            esp_secure_zero(ike->tx_frag_plain, sizeof(ike->tx_frag_plain));
+        }
     } else {
         ike->tx_frag_next += 1u;
     }
+    return ESP_IKE_OK;
+}
+
+esp_ike_err_t ikev2_retransmit_frag1(esp_ike_ctx_t *ike,
+                                     uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    size_t max_chunk, first_len;
+    esp_ike_err_t err;
+
+    if (!ike->tx_req_fragmented || ike->tx_frag_total <= 1u || ike->tx_frag_plain_len == 0u) {
+        return ESP_IKE_ERR_INVALID_STATE;
+    }
+    max_chunk = skf_max_chunk(ike);
+    if (max_chunk == 0u) {
+        return ESP_IKE_ERR_INVALID_STATE;
+    }
+    first_len = (ike->tx_frag_plain_len < max_chunk) ? ike->tx_frag_plain_len : max_chunk;
+
+    err = build_skf_fragment(ike, ike->tx_frag_exch, ike->tx_frag_flags,
+                             ike->tx_frag_msg_id, ike->tx_frag_first_pl,
+                             1u, (uint16_t)ike->tx_frag_total,
+                             ike->tx_frag_plain, first_len,
+                             out_buf, out_cap, out_len);
+    if (err != ESP_IKE_OK) {
+        return err;
+    }
+    err = ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+    if (err != ESP_IKE_OK) {
+        *out_len = 0u;
+        return err;
+    }
+    ike->tx_frag_next = 2u;
     return ESP_IKE_OK;
 }
 
@@ -658,7 +698,7 @@ esp_ike_err_t ikev2_open_skf_fragment(esp_ike_ctx_t *ike,
     uint16_t skf_len, frag_num, total_frags;
     size_t ct_len, slice_len;
     uint8_t nonce[12];
-    uint8_t slice[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t *slice = ike->scratch;
     uint8_t pad_len, bit, complete_mask;
 
     *out_complete = 0;
@@ -691,7 +731,7 @@ esp_ike_err_t ikev2_open_skf_fragment(esp_ike_ctx_t *ike,
     }
 
     ct_len = (size_t)skf_len - IKE_PL_HDR_SIZE - 4u - IKE_SK_IV_SIZE - IKE_SK_ICV_SIZE;
-    if (ct_len > sizeof(slice)) {
+    if (ct_len > sizeof(ike->scratch)) {
         return ESP_IKE_ERR_BUFFER_TOO_SMALL;
     }
 

@@ -164,6 +164,8 @@ esp_ike_err_t ikev2_open_sk_message(esp_ike_ctx_t *ike,
                                     uint8_t *out_first_pl,
                                     uint8_t *plain_out, size_t plain_cap, size_t *plain_len);
 void          ikev2_reset_rx_frag(esp_ike_ctx_t *ike);
+esp_ike_err_t ikev2_retransmit_frag1(esp_ike_ctx_t *ike,
+                                     uint8_t *out_buf, size_t out_cap, size_t *out_len);
 esp_ike_err_t ikev2_open_skf_fragment(esp_ike_ctx_t *ike,
                                       const uint8_t *in_buf, size_t in_len,
                                       uint8_t exch, uint32_t msg_id,

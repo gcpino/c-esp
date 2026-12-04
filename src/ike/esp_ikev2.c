@@ -927,7 +927,7 @@ esp_ike_err_t esp_ike_rekey_child_sa(esp_ike_ctx_t *ike,
     uint8_t pk[XW_KEM_MAX_PK_BYTES];
     uint8_t sa_body[64], tsi_body[24], tsr_body[24];
     uint8_t old_spi_be[4];
-    uint8_t inner[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t *inner = ike->scratch;
     size_t sa_body_len, tsi_len, tsr_len, pk_len;
     size_t inner_off = 0u;
     uint32_t old_local_spi;
@@ -1001,7 +1001,7 @@ esp_ike_err_t esp_ike_rekey_child_sa(esp_ike_ctx_t *ike,
     err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA, flags,
                            ike->next_tx_msg_id, (uint8_t)ESP_IKE_PAYLOAD_NOTIFY,
                            inner, inner_off, out_buf, out_cap, out_len);
-    esp_secure_zero(inner, sizeof(inner));
+    esp_secure_zero(inner, sizeof(ike->scratch));
 
     if (err != ESP_IKE_OK) {
         return err;
@@ -1040,7 +1040,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
     uint8_t ct[XW_KEM_MAX_CT_BYTES];
     uint8_t ss[32];
     uint8_t sa_body[64], tsi_body[24], tsr_body[24];
-    uint8_t inner[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t *inner = ike->scratch;
     size_t sa_body_len, tsi_len, tsr_len, ct_len;
     size_t inner_off = 0u;
     uint8_t flags;
@@ -1209,7 +1209,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
     err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA, flags,
                            msg_id, (uint8_t)ESP_IKE_PAYLOAD_SA,
                            inner, inner_off, out_buf, out_cap, out_len);
-    esp_secure_zero(inner, sizeof(inner));
+    esp_secure_zero(inner, sizeof(ike->scratch));
 
     if (err != ESP_IKE_OK) {
         return err;
@@ -1473,11 +1473,18 @@ esp_ike_err_t esp_ike_poll(esp_ike_ctx_t *ike, uint64_t now_ns,
                 *out_event = ESP_IKE_EVENT_PEER_DEAD;
                 return ESP_IKE_OK;
             }
-            if (out_buf == NULL || out_cap < ike->last_tx_len) {
-                return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+            if (ike->tx_req_fragmented && ike->tx_frag_total > 1u) {
+                esp_ike_err_t rerr = ikev2_retransmit_frag1(ike, out_buf, out_cap, out_len);
+                if (rerr != ESP_IKE_OK) {
+                    return rerr;
+                }
+            } else {
+                if (out_buf == NULL || out_cap < ike->last_tx_len) {
+                    return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+                }
+                memcpy(out_buf, ike->last_tx_buf, ike->last_tx_len);
+                *out_len = ike->last_tx_len;
             }
-            memcpy(out_buf, ike->last_tx_buf, ike->last_tx_len);
-            *out_len = ike->last_tx_len;
             ike->retransmit_count = (uint8_t)(ike->retransmit_count + 1u);
             ike->last_tx_ns = now_ns;
             {

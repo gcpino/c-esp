@@ -777,6 +777,7 @@ static void test_rfc7383_fragmentation(void) {
     cfg_a.peer_ip       = 0x0A000002u;
     cfg_a.peer_port     = 4500u;
     cfg_a.max_frag_size = 576u;
+    cfg_a.retransmit_base_ns = 1000000000ULL;
     cfg_a.rng           = det_rng;
     cfg_a.rng_ctx       = &rng_a;
 
@@ -829,6 +830,26 @@ static void test_rfc7383_fragmentation(void) {
         CHECK(nfrags <= ESP_IKE_MAX_FRAGS, "frag count within bound");
     }
     CHECK(nfrags == 3u, "X-Wing CREATE_CHILD_SA splits into 3 fragments at 576 B MTU");
+
+    /* 2b. Simulate Wi-Fi loss of initial fragments -> esp_ike_poll() must re-emit ALL 3 fragments */
+    {
+        uint64_t next_dl = 0u;
+        CHECK(esp_ike_poll(&ike_a, now_ns, &next_dl, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_NONE, "arm retransmit timer");
+        now_ns += 1000000000ULL;
+        CHECK(esp_ike_poll(&ike_a, now_ns, &next_dl, frags[0], sizeof(frags[0]), &flens[0], &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_RETRANSMIT && flens[0] <= 576u, "poll retransmits frag 1");
+        nfrags = 1u;
+        for (;;) {
+            size_t fl = 0u;
+            CHECK(esp_ike_next_fragment(&ike_a, frags[nfrags], sizeof(frags[nfrags]), &fl) == ESP_IKE_OK, "retx next");
+            if (fl == 0u) break;
+            CHECK(fl <= 576u, "retx frag <= 576B");
+            flens[nfrags] = fl;
+            nfrags++;
+        }
+        CHECK(nfrags == 3u, "poll retransmit re-emits all 3 SKF fragments");
+    }
 
     /* 3. Deliver out-of-order (frag 3, dup frag 3, tampered frag 2 [rejected!], frag 1, valid frag 2) */
     CHECK(esp_ike_recv(&ike_b, frags[2], flens[2], now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rx frag 3");
