@@ -35,7 +35,8 @@ jobs:
       - name: Gate 5 — Channel Physics Benchmark (cpb) & Wireshark tshark Dissection
         run: make pcap benchmark
 
-      - name: Gate 6 — Clang libFuzzer + ASan/UBSan Corpus Campaign
+      - name: Gate 6 — Clang libFuzzer + ASan/UBSan Corpus Campaign (ESP & IKEv2)
         run: |
           make fuzz
           ./build/fuzz_esp_decrypt -max_total_time=10
+          ./build/fuzz_ikev2_recv -max_total_time=10

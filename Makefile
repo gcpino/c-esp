@@ -22,8 +22,8 @@ XWING_INC     := -I$(XWING_DIR)/include
 XWING_CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -fno-common $(XWING_INC)
 XWING_SRCS    := $(XWING_DIR)/src/fips202.c $(XWING_DIR)/src/x25519.c $(XWING_DIR)/src/mlkem768.c $(XWING_DIR)/src/xwing.c
 XWING_OBJS    := $(patsubst $(XWING_DIR)/src/%.c,$(BUILD_DIR)/xwing_%.o,$(XWING_SRCS))
-IKE_SRCS      := src/ike/esp_ikev2.c
-IKE_OBJS      := $(BUILD_DIR)/esp_ikev2.o
+IKE_SRCS      := src/ike/ikev2_crypto.c src/ike/ikev2_wire.c src/ike/esp_ikev2.c
+IKE_OBJS      := $(patsubst src/ike/%.c,$(BUILD_DIR)/%.o,$(IKE_SRCS))
 
 SRCS      := $(sort $(wildcard src/*.c))
 OBJS      := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS))
@@ -69,7 +69,7 @@ $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 $(BUILD_DIR)/xwing_%.o: $(XWING_DIR)/src/%.c | $(BUILD_DIR)
 	$(CC) $(XWING_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/esp_ikev2.o: src/ike/esp_ikev2.c | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: src/ike/%.c src/ike/ikev2_internal.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(XWING_INC) -c $< -o $@
 
 $(LIB_A): $(OBJS) | $(BUILD_DIR)
@@ -131,6 +131,9 @@ ct-check: $(BUILD_DIR)/test_ct_dudect$(EXE) $(BUILD_DIR)/test_ct_valgrind$(EXE)
 				./$$bin || exit 1; \
 			fi; \
 		done; \
+		if $(CC) $(CFLAGS) -Wno-conversion $(XWING_INC) -fsanitize=address,undefined tests/test_ikev2.c $(IKE_SRCS) $(XWING_SRCS) $(SRCS) -lm -o $(BUILD_DIR)/test_ikev2_asan$(EXE) 2>/dev/null; then \
+			./$(BUILD_DIR)/test_ikev2_asan$(EXE) || exit 1; \
+		fi; \
 	else \
 		echo "[INFO] Host compiler does not provide libasan/libubsan runtime; skipping sanitizer binary link."; \
 	fi
@@ -147,8 +150,9 @@ pcap: $(BUILD_DIR)/sim_channel$(EXE)
 benchmark: $(BUILD_DIR)/sim_channel$(EXE)
 	./$(BUILD_DIR)/sim_channel$(EXE) --benchmark
 
-fuzz: fuzz/fuzz_esp_decrypt.c $(SRCS) | $(BUILD_DIR)
+fuzz: fuzz/fuzz_esp_decrypt.c fuzz/fuzz_ikev2_recv.c $(SRCS) $(IKE_SRCS) $(XWING_SRCS) | $(BUILD_DIR)
 	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=fuzzer,address,undefined -Iinclude fuzz/fuzz_esp_decrypt.c $(SRCS) -o $(BUILD_DIR)/fuzz_esp_decrypt$(EXE)
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=fuzzer,address,undefined -Iinclude $(XWING_INC) fuzz/fuzz_ikev2_recv.c $(IKE_SRCS) $(XWING_SRCS) $(SRCS) -o $(BUILD_DIR)/fuzz_ikev2_recv$(EXE)
 
 clean:
 	rm -rf $(BUILD_DIR) esp_capture.pcap esp_sa_keys
