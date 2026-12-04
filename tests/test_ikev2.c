@@ -1,0 +1,656 @@
+/**
+ * @file test_ikev2.c
+ * @brief Verification suite for Sans-IO IKEv2 + X-Wing hybrid PQ key exchange
+ *        and automatic c-esp Security Association establishment & rekeying.
+ */
+#include "esp/esp_ikev2.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(cond, msg)                                                      \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "[FAIL] %s (line %d)\n", (msg), __LINE__);        \
+            exit(1);                                                          \
+        }                                                                     \
+    } while (0)
+
+/* Deterministic xorshift64* PRNG for reproducible tests (NOT for production). */
+typedef struct {
+    uint64_t state;
+} det_rng_t;
+
+static int det_rng(void *ctx, uint8_t *out, size_t len) {
+    det_rng_t *r = (det_rng_t *)ctx;
+    size_t i = 0u;
+    while (i < len) {
+        uint64_t x = r->state;
+        size_t j;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        r->state = x;
+        x *= 0x2545F4914F6CDD1DULL;
+        for (j = 0u; j < 8u && i < len; ++j, ++i) {
+            out[i] = (uint8_t)((x >> (j * 8u)) & 0xFFu);
+        }
+    }
+    return 0;
+}
+
+static void assert_esp_roundtrip(esp_context_t *tx, esp_context_t *rx,
+                                 const char *msg, uint64_t now_ns,
+                                 esp_event_t *tx_ev_out) {
+    uint8_t frame[256];
+    size_t msg_len = strlen(msg);
+    size_t frame_len = 0u;
+    size_t dec_off = 0u;
+    size_t dec_len = 0u;
+    uint8_t next_hdr = 0u;
+    esp_event_t ev_tx = ESP_EVENT_NONE;
+    esp_event_t ev_rx = ESP_EVENT_NONE;
+
+    memcpy(frame + ESP_HDR_SIZE, msg, msg_len);
+    CHECK(esp_encrypt_in_place(tx, frame, sizeof(frame), ESP_HDR_SIZE, msg_len,
+                               59u, now_ns, &frame_len, &ev_tx) == ESP_OK,
+          "esp_encrypt_in_place failed");
+    CHECK(esp_decrypt_in_place(rx, frame, frame_len, now_ns,
+                               &dec_off, &dec_len, &next_hdr, &ev_rx) == ESP_OK,
+          "esp_decrypt_in_place failed");
+    CHECK(dec_len == msg_len && next_hdr == 59u, "decrypted length/next_hdr mismatch");
+    CHECK(memcmp(frame + dec_off, msg, msg_len) == 0, "decrypted plaintext mismatch");
+    if (tx_ev_out != NULL) {
+        *tx_ev_out = ev_tx;
+    }
+}
+
+static void run_handshake_suite(esp_ike_aead_t aead, esp_ike_kem_t kem, const char *label) {
+    static const uint8_t psk[] = "c-esp-post-quantum-ikev2-test-psk-32b";
+    static const uint8_t id_a[] = "node-alpha.mesh";
+    static const uint8_t id_b[] = "node-bravo.mesh";
+
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    det_rng_t rng_a = {0xA1B2C3D4E5F60708ULL ^ (uint64_t)kem};
+    det_rng_t rng_b = {0x9988776655443322ULL ^ (uint64_t)aead};
+    esp_ike_config_t cfg_a, cfg_b;
+
+    uint8_t msg1[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t msg2[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t msg3[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t msg4[ESP_IKE_MAX_MSG_SIZE];
+    size_t len1 = 0u, len2 = 0u, len3 = 0u, len4 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    uint64_t now_ns = 1000000000ULL;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a init");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b init");
+
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role             = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead             = aead;
+    cfg_a.kem              = kem;
+    cfg_a.psk              = psk;
+    cfg_a.psk_len          = sizeof(psk) - 1u;
+    cfg_a.local_id         = id_a;
+    cfg_a.local_id_len     = sizeof(id_a) - 1u;
+    cfg_a.peer_id          = id_b;
+    cfg_a.peer_id_len      = sizeof(id_b) - 1u;
+    cfg_a.rekey_overlap_ns = 5000000000ULL;
+    cfg_a.rng              = det_rng;
+    cfg_a.rng_ctx          = &rng_a;
+
+    cfg_b              = cfg_a;
+    cfg_b.role         = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id     = id_b;
+    cfg_b.local_id_len = sizeof(id_b) - 1u;
+    cfg_b.peer_id      = id_a;
+    cfg_b.peer_id_len  = sizeof(id_a) - 1u;
+    cfg_b.rng_ctx      = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "ike_a init");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "ike_b init");
+
+    /* 1. IKE_SA_INIT */
+    CHECK(esp_ike_initiate(&ike_a, msg1, sizeof(msg1), &len1) == ESP_IKE_OK, "initiate");
+    CHECK(esp_ike_recv(&ike_b, msg1, len1, now_ns, msg2, sizeof(msg2), &len2, &ev) == ESP_IKE_OK,
+          "responder handle IKE_SA_INIT");
+    CHECK(ev == ESP_IKE_EVENT_NONE && len2 > 0u, "responder INIT reply");
+
+    /* 2. IKE_AUTH */
+    CHECK(esp_ike_recv(&ike_a, msg2, len2, now_ns, msg3, sizeof(msg3), &len3, &ev) == ESP_IKE_OK,
+          "initiator handle IKE_SA_INIT resp");
+    CHECK(ev == ESP_IKE_EVENT_NONE && len3 > 0u, "initiator AUTH req");
+
+    CHECK(esp_ike_recv(&ike_b, msg3, len3, now_ns, msg4, sizeof(msg4), &len4, &ev) == ESP_IKE_OK,
+          "responder handle IKE_AUTH req");
+    CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED && len4 > 0u, "responder SA established");
+
+    CHECK(esp_ike_recv(&ike_a, msg4, len4, now_ns, NULL, 0u, &len1, &ev) == ESP_IKE_OK,
+          "initiator handle IKE_AUTH resp");
+    CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED && len1 == 0u, "initiator SA established");
+
+    CHECK(ike_a.state == ESP_IKE_STATE_ESTABLISHED, "ike_a state established");
+    CHECK(ike_b.state == ESP_IKE_STATE_ESTABLISHED, "ike_b state established");
+
+    /* Bidirectional ESP data-plane traffic works immediately with auto-installed SAs */
+    assert_esp_roundtrip(&esp_a, &esp_b, "Initiator -> Responder PQ ESP payload", now_ns, NULL);
+    assert_esp_roundtrip(&esp_b, &esp_a, "Responder -> Initiator PQ ESP payload", now_ns, NULL);
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+
+    printf("[PASS] handshake + auto ESP SA (%s)\n", label);
+}
+
+static void test_auto_rekey_and_overlap(void) {
+    static const uint8_t psk[] = "rekey-pfs-shared-secret-key";
+    static const uint8_t id_a[] = "gw-east";
+    static const uint8_t id_b[] = "gw-west";
+
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    det_rng_t rng_a = {0x1111222233334444ULL};
+    det_rng_t rng_b = {0x5555666677778888ULL};
+    esp_ike_config_t cfg_a, cfg_b;
+
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t m3[ESP_IKE_MAX_MSG_SIZE], m4[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u, l3 = 0u, l4 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    esp_event_t esp_ev = ESP_EVENT_NONE;
+    uint64_t now_ns = 1000000000ULL;
+
+    uint8_t inflight_frame[256];
+    size_t inflight_len = 0u;
+    uint32_t old_tx_spi;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a init");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b init");
+
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role                        = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead                        = ESP_IKE_AEAD_CHACHA20_POLY1305;
+    cfg_a.kem                         = ESP_IKE_KEM_XWING;
+    cfg_a.psk                         = psk;
+    cfg_a.psk_len                     = sizeof(psk) - 1u;
+    cfg_a.local_id                    = id_a;
+    cfg_a.local_id_len                = sizeof(id_a) - 1u;
+    cfg_a.peer_id                     = id_b;
+    cfg_a.peer_id_len                 = sizeof(id_b) - 1u;
+    cfg_a.child_lifetime.soft_packets = 2u;
+    cfg_a.child_lifetime.hard_packets = 10u;
+    cfg_a.rekey_overlap_ns            = 5000000000ULL;
+    cfg_a.rng                         = det_rng;
+    cfg_a.rng_ctx                     = &rng_a;
+
+    cfg_b              = cfg_a;
+    cfg_b.role         = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id     = id_b;
+    cfg_b.local_id_len = sizeof(id_b) - 1u;
+    cfg_b.peer_id      = id_a;
+    cfg_b.peer_id_len  = sizeof(id_a) - 1u;
+    cfg_b.rng_ctx      = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "ike_a init");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "ike_b init");
+
+    /* Establish initial SA */
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "init");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "init r");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "auth i");
+    CHECK(esp_ike_recv(&ike_b, m3, l3, now_ns, m4, sizeof(m4), &l4, &ev) == ESP_IKE_OK, "auth r");
+    CHECK(esp_ike_recv(&ike_a, m4, l4, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK, "auth done");
+    old_tx_spi = esp_a.tx_sa.spi;
+
+    /* Packet 1 & Packet 2 trigger ESP_EVENT_SA_SOFT_EXPIRE */
+    assert_esp_roundtrip(&esp_a, &esp_b, "pkt-1", now_ns, &esp_ev);
+    CHECK(esp_ev == ESP_EVENT_NONE, "pkt-1 no soft expire");
+
+    /* Encrypt packet 2 and hold it "in-flight" across the rekey */
+    memcpy(inflight_frame + ESP_HDR_SIZE, "in-flight-pkt", 13u);
+    CHECK(esp_encrypt_in_place(&esp_a, inflight_frame, sizeof(inflight_frame),
+                               ESP_HDR_SIZE, 13u, 59u, now_ns,
+                               &inflight_len, &esp_ev) == ESP_OK, "encrypt in-flight");
+    CHECK(esp_ev == ESP_EVENT_SA_SOFT_EXPIRE, "soft lifetime must trigger rekey");
+
+    /* Trigger CREATE_CHILD_SA PQ-PFS rekey */
+    now_ns += 100000000ULL;
+    CHECK(esp_ike_rekey_child_sa(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "rekey req");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rekey resp");
+    CHECK(ev == ESP_IKE_EVENT_CHILD_SA_REKEYED, "responder child SA rekeyed");
+
+    /* Stale replay of CREATE_CHILD_SA must be rejected */
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m3, sizeof(m3), &l3, &ev) == ESP_IKE_ERR_BAD_MSG_ID,
+          "replayed CREATE_CHILD_SA rejected");
+
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l3, &ev) == ESP_IKE_OK, "rekey finish");
+    CHECK(ev == ESP_IKE_EVENT_CHILD_SA_REKEYED, "initiator child SA rekeyed");
+    CHECK(esp_a.tx_sa.spi != old_tx_spi, "outbound SPI rotated");
+    CHECK(ike_a.rekey_count == 1u && ike_b.rekey_count == 1u, "rekey_count incremented");
+
+    /* New-SA traffic works */
+    assert_esp_roundtrip(&esp_a, &esp_b, "post-rekey-pkt", now_ns, NULL);
+    assert_esp_roundtrip(&esp_b, &esp_a, "post-rekey-reply", now_ns, NULL);
+
+    /* Delayed in-flight packet encrypted under OLD SA still decrypts during overlap! */
+    {
+        size_t off = 0u, plen = 0u;
+        uint8_t nh = 0u;
+        CHECK(esp_decrypt_in_place(&esp_b, inflight_frame, inflight_len, now_ns,
+                                   &off, &plen, &nh, &esp_ev) == ESP_OK,
+              "in-flight packet decrypted via overlap ring");
+        CHECK(plen == 13u && memcmp(inflight_frame + off, "in-flight-pkt", 13u) == 0,
+              "in-flight payload matches");
+    }
+
+    /* Authenticated INFORMATIONAL close wipes both IKE and ESP contexts */
+    CHECK(esp_ike_close(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "ike_a close");
+    CHECK(ike_a.state == ESP_IKE_STATE_CLOSED, "ike_a closed");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, NULL, 0u, &l2, &ev) == ESP_IKE_OK, "ike_b recv close");
+    CHECK(ev == ESP_IKE_EVENT_CLOSED && ike_b.state == ESP_IKE_STATE_CLOSED, "ike_b closed");
+
+    /* Post-close ESP encrypt must fail (keys wiped) */
+    {
+        uint8_t buf[128];
+        size_t fl = 0u;
+        CHECK(esp_encrypt_in_place(&esp_b, buf, sizeof(buf), ESP_HDR_SIZE, 8u,
+                                   59u, now_ns, &fl, &esp_ev) == ESP_ERR_NO_SA,
+              "wiped ESP context rejects traffic");
+    }
+
+    printf("[PASS] soft-lifetime CREATE_CHILD_SA PQ-PFS rekey + overlap + INFORMATIONAL close\n");
+}
+
+static void test_auth_and_tamper_rejection(void) {
+    static const uint8_t psk_a[] = "correct-horse-battery-staple";
+    static const uint8_t psk_b[] = "wrong-psk-must-be-rejected!!";
+    static const uint8_t id_a[]  = "peer-a";
+    static const uint8_t id_b[]  = "peer-b";
+
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    det_rng_t rng_a = {0xCAFEBABE00000001ULL};
+    det_rng_t rng_b = {0xDEADBEEF00000002ULL};
+    esp_ike_config_t cfg_a, cfg_b;
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE], m3[ESP_IKE_MAX_MSG_SIZE], m4[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u, l3 = 0u, l4 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+
+    /* Case 1: Wrong PSK fails IKE_AUTH */
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b");
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role         = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead         = ESP_IKE_AEAD_CHACHA20_POLY1305;
+    cfg_a.kem          = ESP_IKE_KEM_XWING;
+    cfg_a.psk          = psk_a;
+    cfg_a.psk_len      = sizeof(psk_a) - 1u;
+    cfg_a.local_id     = id_a;
+    cfg_a.local_id_len = sizeof(id_a) - 1u;
+    cfg_a.peer_id      = id_b;
+    cfg_a.peer_id_len  = sizeof(id_b) - 1u;
+    cfg_a.rng          = det_rng;
+    cfg_a.rng_ctx      = &rng_a;
+
+    cfg_b              = cfg_a;
+    cfg_b.role         = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.psk          = psk_b;
+    cfg_b.psk_len      = sizeof(psk_b) - 1u;
+    cfg_b.local_id     = id_b;
+    cfg_b.local_id_len = sizeof(id_b) - 1u;
+    cfg_b.peer_id      = id_a;
+    cfg_b.peer_id_len  = sizeof(id_a) - 1u;
+    cfg_b.rng_ctx      = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "init b");
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "m1");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, 0u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "m2");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, 0u, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "m3");
+    CHECK(esp_ike_recv(&ike_b, m3, l3, 0u, m4, sizeof(m4), &l4, &ev) == ESP_IKE_ERR_AUTH_FAILED,
+          "wrong PSK rejected");
+    CHECK(esp_b.tx_sa.state == ESP_SA_UNINITIALIZED, "no SA installed on auth failure");
+
+    /* Case 2: Tampered SK ciphertext fails AEAD check */
+    cfg_b.psk     = psk_a;
+    cfg_b.psk_len = sizeof(psk_a) - 1u;
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "reinit a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "reinit b");
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "m1");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, 0u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "m2");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, 0u, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "m3");
+    m3[l3 - 20u] ^= 0x01u;
+    CHECK(esp_ike_recv(&ike_b, m3, l3, 0u, m4, sizeof(m4), &l4, &ev) == ESP_IKE_ERR_AUTH_FAILED,
+          "tampered SK payload rejected");
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+
+    printf("[PASS] PSK mismatch & SK tamper rejection\n");
+}
+
+static void test_dpd_and_retransmission(void) {
+    static const uint8_t psk[]  = "dpd-retx-shared-secret-key";
+    static const uint8_t id_a[] = "node-a.dpd";
+    static const uint8_t id_b[] = "node-b.dpd";
+
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    det_rng_t rng_a = {0x1020304050607080ULL};
+    det_rng_t rng_b = {0x8070605040302010ULL};
+    esp_ike_config_t cfg_a, cfg_b;
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t m3[ESP_IKE_MAX_MSG_SIZE], m4[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u, l3 = 0u, l4 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    uint64_t now_ns = 1000000000ULL;
+    uint64_t deadline = 0u;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b");
+
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role               = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead               = ESP_IKE_AEAD_CHACHA20_POLY1305;
+    cfg_a.kem                = ESP_IKE_KEM_XWING;
+    cfg_a.psk                = psk;
+    cfg_a.psk_len            = sizeof(psk) - 1u;
+    cfg_a.local_id           = id_a;
+    cfg_a.local_id_len       = sizeof(id_a) - 1u;
+    cfg_a.peer_id            = id_b;
+    cfg_a.peer_id_len        = sizeof(id_b) - 1u;
+    cfg_a.retransmit_base_ns = 1000000000ULL; /* 1s */
+    cfg_a.max_retransmits    = 2u;
+    cfg_a.dpd_interval_ns    = 10000000000ULL; /* 10s */
+    cfg_a.rng                = det_rng;
+    cfg_a.rng_ctx            = &rng_a;
+
+    cfg_b              = cfg_a;
+    cfg_b.role         = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id     = id_b;
+    cfg_b.local_id_len = sizeof(id_b) - 1u;
+    cfg_b.peer_id      = id_a;
+    cfg_b.peer_id_len  = sizeof(id_a) - 1u;
+    cfg_b.rng_ctx      = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "init b");
+
+    /* 1. Initiate and simulate packet drop -> poll arms & triggers retransmit */
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "initiate");
+    CHECK(esp_ike_poll(&ike_a, now_ns, &deadline, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "poll arm");
+    CHECK(ev == ESP_IKE_EVENT_NONE && deadline == now_ns + 1000000000ULL, "deadline armed");
+
+    now_ns = deadline;
+    CHECK(esp_ike_poll(&ike_a, now_ns, &deadline, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "poll retx");
+    CHECK(ev == ESP_IKE_EVENT_RETRANSMIT && l2 == l1 && memcmp(m1, m2, l1) == 0, "retransmit exact packet");
+    CHECK(deadline == now_ns + 2000000000ULL, "exponential backoff 2x");
+
+    /* Complete handshake with retransmitted m2 */
+    CHECK(esp_ike_recv(&ike_b, m2, l2, now_ns, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "r init");
+    CHECK(esp_ike_recv(&ike_a, m3, l3, now_ns, m4, sizeof(m4), &l4, &ev) == ESP_IKE_OK, "i auth");
+    CHECK(esp_ike_recv(&ike_b, m4, l4, now_ns, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "r auth");
+    CHECK(esp_ike_recv(&ike_a, m3, l3, now_ns, NULL, 0u, &l4, &ev) == ESP_IKE_OK, "i done");
+
+    /* 2. Advance past idle DPD interval -> DPD probe -> Responder reply -> DPD_OK */
+    now_ns += 10000000000ULL;
+    CHECK(esp_ike_poll(&ike_a, now_ns, &deadline, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "dpd send");
+    CHECK(ev == ESP_IKE_EVENT_DPD_SENT && l1 > 0u, "DPD probe emitted");
+
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "dpd reply");
+    CHECK(l2 > 0u && ev == ESP_IKE_EVENT_NONE, "responder emitted empty INFORMATIONAL reply");
+
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l3, &ev) == ESP_IKE_OK, "dpd ack");
+    CHECK(ev == ESP_IKE_EVENT_DPD_OK, "initiator received DPD_OK");
+
+    /* 3. Unanswered DPD probes exceed max_retransmits -> PEER_DEAD + wipe */
+    now_ns += 10000000000ULL;
+    CHECK(esp_ike_poll(&ike_a, now_ns, &deadline, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "dpd 2");
+    CHECK(ev == ESP_IKE_EVENT_DPD_SENT, "DPD 2 sent");
+
+    now_ns = deadline;
+    CHECK(esp_ike_poll(&ike_a, now_ns, &deadline, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "retx 1");
+    CHECK(ev == ESP_IKE_EVENT_RETRANSMIT, "DPD retx 1");
+
+    now_ns = deadline;
+    CHECK(esp_ike_poll(&ike_a, now_ns, &deadline, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "retx 2");
+    CHECK(ev == ESP_IKE_EVENT_RETRANSMIT, "DPD retx 2");
+
+    now_ns = deadline;
+    CHECK(esp_ike_poll(&ike_a, now_ns, &deadline, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "peer dead");
+    CHECK(ev == ESP_IKE_EVENT_PEER_DEAD && ike_a.state == ESP_IKE_STATE_CLOSED, "PEER_DEAD closes session");
+    CHECK(esp_a.tx_sa.state == ESP_SA_UNINITIALIZED, "ESP context wiped on PEER_DEAD");
+
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] esp_ike_poll() retransmission backoff, DPD liveness, and PEER_DEAD teardown\n");
+}
+
+static void test_notify_critical_and_rekey_sa(void) {
+    static const uint8_t psk[]  = "notify-critical-test-psk";
+    static const uint8_t id_a[] = "peer-i";
+    static const uint8_t id_b[] = "peer-r";
+
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    det_rng_t rng_a = {0xAAAA111122223333ULL};
+    det_rng_t rng_b = {0xBBBB444455556666ULL};
+    esp_ike_config_t cfg_a, cfg_b;
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t m3[ESP_IKE_MAX_MSG_SIZE], m4[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u, l3 = 0u, l4 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b");
+
+    /* Case 1: Proposal mismatch -> Responder emits N(NO_PROPOSAL_CHOSEN) */
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role         = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead         = ESP_IKE_AEAD_CHACHA20_POLY1305;
+    cfg_a.kem          = ESP_IKE_KEM_XWING;
+    cfg_a.psk          = psk;
+    cfg_a.psk_len      = sizeof(psk) - 1u;
+    cfg_a.local_id     = id_a;
+    cfg_a.local_id_len = sizeof(id_a) - 1u;
+    cfg_a.peer_id      = id_b;
+    cfg_a.peer_id_len  = sizeof(id_b) - 1u;
+    cfg_a.rng          = det_rng;
+    cfg_a.rng_ctx      = &rng_a;
+
+    cfg_b              = cfg_a;
+    cfg_b.role         = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.kem          = ESP_IKE_KEM_X25519; /* mismatch */
+    cfg_b.local_id     = id_b;
+    cfg_b.local_id_len = sizeof(id_b) - 1u;
+    cfg_b.peer_id      = id_a;
+    cfg_b.peer_id_len  = sizeof(id_a) - 1u;
+    cfg_b.rng_ctx      = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "init b");
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "init");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, 0u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_ERR_UNSUPPORTED,
+          "responder rejects mismatched KEM");
+    CHECK(l2 == ESP_IKE_HDR_SIZE + 8u, "NO_PROPOSAL_CHOSEN notify emitted");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, 0u, m3, sizeof(m3), &l3, &ev) == ESP_IKE_ERR_UNSUPPORTED,
+          "initiator handles notify");
+    CHECK(ike_a.last_notify_type == ESP_IKE_NOTIFY_NO_PROPOSAL_CHOSEN, "recorded NO_PROPOSAL_CHOSEN");
+
+    /* Case 2: Unknown critical payload (0x80) rejected with UNSUPPORTED_CRITICAL_PAYLOAD */
+    cfg_b.kem = ESP_IKE_KEM_XWING;
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "reinit a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "reinit b");
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "init");
+    /* Append a 4-byte unknown payload (type 99) with critical bit 0x80 after Ni */
+    m1[l1 - 36u] = 99u; /* Ni's next_payload = 99 */
+    m1[l1 + 0u]  = 0u;  /* next = NONE */
+    m1[l1 + 1u]  = 0x80u; /* CRITICAL bit set */
+    m1[l1 + 2u]  = 0u;
+    m1[l1 + 3u]  = 4u;
+    l1 += 4u;
+    m1[24] = (uint8_t)(l1 >> 24); m1[25] = (uint8_t)(l1 >> 16);
+    m1[26] = (uint8_t)(l1 >> 8);  m1[27] = (uint8_t)(l1 & 0xFFu);
+    CHECK(esp_ike_recv(&ike_b, m1, l1, 0u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_ERR_CRITICAL_PAYLOAD,
+          "critical unknown payload rejected");
+    CHECK(l2 == ESP_IKE_HDR_SIZE + 9u, "UNSUPPORTED_CRITICAL_PAYLOAD notify emitted");
+
+    /* Case 3: Verify N(REKEY_SA) carries retiring SPI during CREATE_CHILD_SA */
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "reinit a2");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "reinit b2");
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "init");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, 0u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "m2");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, 0u, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "m3");
+    CHECK(esp_ike_recv(&ike_b, m3, l3, 0u, m4, sizeof(m4), &l4, &ev) == ESP_IKE_OK, "m4");
+    CHECK(esp_ike_recv(&ike_a, m4, l4, 0u, NULL, 0u, &l1, &ev) == ESP_IKE_OK, "est");
+
+    {
+        uint32_t old_local_spi = ike_a.local_child_spi;
+        CHECK(esp_ike_rekey_child_sa(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "rekey");
+        CHECK(esp_ike_recv(&ike_b, m1, l1, 1000u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rekey r");
+        CHECK(ike_b.rekeyed_peer_spi == old_local_spi, "N(REKEY_SA) carried exact old SPI");
+    }
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] N(NO_PROPOSAL_CHOSEN), critical-bit check, and N(REKEY_SA) SPI delivery\n");
+}
+
+static void test_ts_narrowing_and_spd_binding(void) {
+    static const uint8_t psk[]  = "ts-narrow-spd-shared-key";
+    static const uint8_t id_a[] = "branch-office";
+    static const uint8_t id_b[] = "hq-gateway";
+
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    esp_spd_t spd_a, spd_b;
+    det_rng_t rng_a = {0x1122334455667788ULL};
+    det_rng_t rng_b = {0x8877665544332211ULL};
+    esp_ike_config_t cfg_a, cfg_b;
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t m3[ESP_IKE_MAX_MSG_SIZE], m4[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u, l3 = 0u, l4 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b");
+    esp_spd_init(&spd_a, ESP_SPD_DISCARD);
+    esp_spd_init(&spd_b, ESP_SPD_DISCARD);
+
+    /* Initiator proposes broad 10.0.0.0/16 <-> 10.1.0.0/16 ANY proto */
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role                 = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead                 = ESP_IKE_AEAD_AES256_GCM;
+    cfg_a.kem                  = ESP_IKE_KEM_XWING;
+    cfg_a.psk                  = psk;
+    cfg_a.psk_len              = sizeof(psk) - 1u;
+    cfg_a.local_id             = id_a;
+    cfg_a.local_id_len         = sizeof(id_a) - 1u;
+    cfg_a.peer_id              = id_b;
+    cfg_a.peer_id_len          = sizeof(id_b) - 1u;
+    cfg_a.local_ts.start_addr  = 0x0A000000u; /* 10.0.0.0 */
+    cfg_a.local_ts.end_addr    = 0x0A00FFFFu; /* 10.0.255.255 */
+    cfg_a.remote_ts.start_addr = 0x0A010000u; /* 10.1.0.0 */
+    cfg_a.remote_ts.end_addr   = 0x0A01FFFFu; /* 10.1.255.255 */
+    cfg_a.spd                  = &spd_a;
+    cfg_a.rng                  = det_rng;
+    cfg_a.rng_ctx              = &rng_a;
+
+    /* Responder narrows to 10.0.1.0/24 <-> 10.1.2.0/24 TCP port 443 */
+    cfg_b                      = cfg_a;
+    cfg_b.role                 = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id             = id_b;
+    cfg_b.local_id_len         = sizeof(id_b) - 1u;
+    cfg_b.peer_id              = id_a;
+    cfg_b.peer_id_len          = sizeof(id_a) - 1u;
+    cfg_b.local_ts.ip_proto    = 6u; /* TCP */
+    cfg_b.local_ts.start_port  = 443u;
+    cfg_b.local_ts.end_port    = 443u;
+    cfg_b.local_ts.start_addr  = 0x0A010200u; /* 10.1.2.0 */
+    cfg_b.local_ts.end_addr    = 0x0A0102FFu; /* 10.1.2.255 */
+    cfg_b.remote_ts.ip_proto   = 6u;
+    cfg_b.remote_ts.start_addr = 0x0A000100u; /* 10.0.1.0 */
+    cfg_b.remote_ts.end_addr   = 0x0A0001FFu; /* 10.0.1.255 */
+    cfg_b.spd                  = &spd_b;
+    cfg_b.rng_ctx              = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "init b");
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "m1");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, 0u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "m2");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, 0u, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "m3");
+    CHECK(esp_ike_recv(&ike_b, m3, l3, 0u, m4, sizeof(m4), &l4, &ev) == ESP_IKE_OK, "m4");
+    CHECK(esp_ike_recv(&ike_a, m4, l4, 0u, NULL, 0u, &l1, &ev) == ESP_IKE_OK, "est");
+
+    /* Verify narrowed TS on Initiator */
+    CHECK(ike_a.negotiated_tsi.start_addr == 0x0A000100u && ike_a.negotiated_tsi.end_addr == 0x0A0001FFu,
+          "TSi narrowed to 10.0.1.0/24");
+    CHECK(ike_a.negotiated_tsr.start_addr == 0x0A010200u && ike_a.negotiated_tsr.end_port == 443u,
+          "TSr narrowed to 10.1.2.0/24:443");
+
+    /* Verify auto-populated SPD rule on Initiator */
+    {
+        esp_spd_tuple4_t allowed = {0x0A000105u, 0x0A01020Au, 50000u, 443u, 6u};
+        esp_spd_tuple4_t denied  = {0x0A000205u, 0x0A01020Au, 50000u, 443u, 6u};
+        uint32_t spi = 0u;
+        CHECK(esp_spd_lookup(&spd_a, &allowed, &spi) == ESP_SPD_PROTECT && spi == esp_a.tx_sa.spi,
+              "SPD auto-bound narrowed rule to outbound SPI");
+        CHECK(esp_spd_lookup(&spd_a, &denied, NULL) == ESP_SPD_DISCARD,
+              "SPD rejects traffic outside narrowed range");
+
+        /* Rekey updates SPD rule SPI in place (count stays 1) */
+        CHECK(esp_ike_rekey_child_sa(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "rekey");
+        CHECK(esp_ike_recv(&ike_b, m1, l1, 1000u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rekey r");
+        CHECK(esp_ike_recv(&ike_a, m2, l2, 1000u, NULL, 0u, &l3, &ev) == ESP_IKE_OK, "rekey i");
+        CHECK(spd_a.count == 1u, "SPD rule updated in place on rekey");
+        CHECK(esp_spd_lookup(&spd_a, &allowed, &spi) == ESP_SPD_PROTECT && spi == esp_a.tx_sa.spi,
+              "SPD SPI rotated to new outbound SA");
+    }
+
+    /* Disjoint TS -> Responder returns TS_UNACCEPTABLE + encrypted Notify */
+    cfg_b.remote_ts.start_addr = 0xAC100000u; /* 172.16.0.0/24 - disjoint from 10.0.0.0/16 */
+    cfg_b.remote_ts.end_addr   = 0xAC1000FFu;
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "reinit a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "reinit b");
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "m1");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, 0u, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "m2");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, 0u, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "m3");
+    CHECK(esp_ike_recv(&ike_b, m3, l3, 0u, m4, sizeof(m4), &l4, &ev) == ESP_IKE_ERR_TS_UNACCEPTABLE,
+          "disjoint TS rejected");
+    CHECK(l4 > 0u, "encrypted TS_UNACCEPTABLE notify emitted");
+    CHECK(esp_ike_recv(&ike_a, m4, l4, 0u, NULL, 0u, &l1, &ev) == ESP_IKE_ERR_TS_UNACCEPTABLE,
+          "initiator receives TS_UNACCEPTABLE");
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] RFC 7296 §2.9 Traffic Selector narrowing + auto SPD rule binding & rekey update\n");
+}
+
+int main(void) {
+    run_handshake_suite(ESP_IKE_AEAD_CHACHA20_POLY1305, ESP_IKE_KEM_XWING,
+                        "X-Wing + ChaCha20-Poly1305");
+    run_handshake_suite(ESP_IKE_AEAD_AES256_GCM, ESP_IKE_KEM_XWING,
+                        "X-Wing + AES-256-GCM");
+    run_handshake_suite(ESP_IKE_AEAD_CHACHA20_POLY1305, ESP_IKE_KEM_MLKEM768,
+                        "ML-KEM-768 + ChaCha20-Poly1305");
+    run_handshake_suite(ESP_IKE_AEAD_AES256_GCM, ESP_IKE_KEM_X25519,
+                        "X25519 + AES-256-GCM");
+    test_auto_rekey_and_overlap();
+    test_auth_and_tamper_rejection();
+    test_dpd_and_retransmission();
+    test_notify_critical_and_rekey_sa();
+    test_ts_narrowing_and_spd_binding();
+    printf("ALL IKEV2 + X-WING TESTS PASSED\n");
+    return 0;
+}

@@ -15,6 +15,15 @@ endif
 
 BUILD_DIR := build
 LIB_A     := $(BUILD_DIR)/libcesp.a
+IKE_LIB_A := $(BUILD_DIR)/libcesp_ike.a
+
+XWING_DIR     := third_party/c-xwing
+XWING_INC     := -I$(XWING_DIR)/include
+XWING_CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -fno-common $(XWING_INC)
+XWING_SRCS    := $(XWING_DIR)/src/fips202.c $(XWING_DIR)/src/x25519.c $(XWING_DIR)/src/mlkem768.c $(XWING_DIR)/src/xwing.c
+XWING_OBJS    := $(patsubst $(XWING_DIR)/src/%.c,$(BUILD_DIR)/xwing_%.o,$(XWING_SRCS))
+IKE_SRCS      := src/ike/esp_ikev2.c
+IKE_OBJS      := $(BUILD_DIR)/esp_ikev2.o
 
 SRCS      := $(sort $(wildcard src/*.c))
 OBJS      := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS))
@@ -25,6 +34,9 @@ ifneq ($(wildcard examples/baremetal_loopback.c),)
 endif
 ifneq ($(wildcard examples/linux_udp_tun.c),)
     EXAMPLES += $(BUILD_DIR)/linux_udp_tun$(EXE)
+endif
+ifneq ($(wildcard examples/ikev2_pq_demo.c),)
+    EXAMPLES += $(BUILD_DIR)/ikev2_pq_demo$(EXE)
 endif
 
 TESTS :=
@@ -40,10 +52,13 @@ endif
 ifneq ($(wildcard tests/test_spd.c),)
     TESTS += $(BUILD_DIR)/test_spd$(EXE)
 endif
+ifneq ($(wildcard tests/test_ikev2.c),)
+    TESTS += $(BUILD_DIR)/test_ikev2$(EXE)
+endif
 
 .PHONY: all test symbol-check ct-check pcap benchmark fuzz clean
 
-all: $(LIB_A) $(EXAMPLES)
+all: $(LIB_A) $(IKE_LIB_A) $(EXAMPLES)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -51,14 +66,29 @@ $(BUILD_DIR):
 $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/xwing_%.o: $(XWING_DIR)/src/%.c | $(BUILD_DIR)
+	$(CC) $(XWING_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/esp_ikev2.o: src/ike/esp_ikev2.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(XWING_INC) -c $< -o $@
+
 $(LIB_A): $(OBJS) | $(BUILD_DIR)
 	$(AR) rcs $@ $(OBJS)
+
+$(IKE_LIB_A): $(IKE_OBJS) $(XWING_OBJS) | $(BUILD_DIR)
+	$(AR) rcs $@ $(IKE_OBJS) $(XWING_OBJS)
 
 $(BUILD_DIR)/baremetal_loopback$(EXE): examples/baremetal_loopback.c $(LIB_A) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_A) -o $@
 
 $(BUILD_DIR)/linux_udp_tun$(EXE): examples/linux_udp_tun.c $(LIB_A) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_A) $(UDP_LIBS) -o $@
+
+$(BUILD_DIR)/ikev2_pq_demo$(EXE): examples/ikev2_pq_demo.c $(IKE_LIB_A) $(LIB_A) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(XWING_INC) $< $(IKE_LIB_A) $(LIB_A) -o $@
+
+$(BUILD_DIR)/test_ikev2$(EXE): tests/test_ikev2.c $(IKE_LIB_A) $(LIB_A) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(XWING_INC) $< $(IKE_LIB_A) $(LIB_A) -lm -o $@
 
 $(BUILD_DIR)/test_%$(EXE): tests/test_%.c $(LIB_A) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_A) -lm -o $@
@@ -72,14 +102,16 @@ test: $(TESTS)
 		./$$t || exit 1; \
 	done
 
-symbol-check: $(LIB_A)
-	@echo "[GATE] Checking $(LIB_A) for forbidden heap and OS symbols..."
-	@if $(NM) -u $(LIB_A) | grep -E '(_?malloc|_?calloc|_?realloc|_?free|_?printf|_?fprintf|_?fopen|_?clock_gettime|_?socket|_?recv|_?send)'; then \
-		echo "[FAIL] Forbidden dynamic allocation or OS symbol found in $(LIB_A)"; \
-		exit 1; \
-	else \
-		echo "[PASS] Zero heap/OS symbols in $(LIB_A)"; \
-	fi
+symbol-check: $(LIB_A) $(IKE_LIB_A)
+	@echo "[GATE] Checking $(LIB_A) and $(IKE_LIB_A) for forbidden heap and OS symbols..."
+	@for lib in $(LIB_A) $(IKE_LIB_A); do \
+		if $(NM) -u $$lib | grep -E '(_?malloc|_?calloc|_?realloc|_?free|_?printf|_?fprintf|_?fopen|_?clock_gettime|_?socket|_?recv|_?send)'; then \
+			echo "[FAIL] Forbidden dynamic allocation or OS symbol found in $$lib"; \
+			exit 1; \
+		else \
+			echo "[PASS] Zero heap/OS symbols in $$lib"; \
+		fi; \
+	done
 
 ct-check: $(BUILD_DIR)/test_ct_dudect$(EXE) $(BUILD_DIR)/test_ct_valgrind$(EXE)
 	@echo "[GATE] Running dudect constant-time verification..."

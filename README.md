@@ -1,15 +1,15 @@
-# `c-esp` — Zero-Allocation Sans-IO IPsec ESP Data-Plane Engine in C11
+# `c-esp` — Zero-Allocation Sans-IO IPsec ESP & Post-Quantum IKEv2 Engine in C11
 
 [![CI Verification Gates](https://github.com/gcpino/c-esp/actions/workflows/ci.yml/badge.svg)](https://github.com/gcpino/c-esp/actions/workflows/ci.yml)
-[![Release: v1.1.0](https://img.shields.io/badge/release-v1.1.0-c86446.svg)](https://github.com/gcpino/c-esp/releases)
+[![Release: v1.2.0](https://img.shields.io/badge/release-v1.2.0-c86446.svg)](https://github.com/gcpino/c-esp/releases)
 [![Language: C11](https://img.shields.io/badge/std-C11%20(freestanding)-b25d3b.svg)](#)
 [![Heap Allocations: 0](https://img.shields.io/badge/malloc%2Ffree-0%20bytes-4f785e.svg)](#)
-[![Standards: RFC 4303 / 7634 / 4106 / 6479 / 4301 / 3948](https://img.shields.io/badge/IETF-RFC%204303%20%7C%207634%20%7C%204106%20%7C%206479%20%7C%204301-48697a.svg)](#)
+[![Standards: RFC 4303 / 7296 / 7634 / 4106 / 6479 / 4301 / 8031](https://img.shields.io/badge/IETF-RFC%204303%20%7C%207296%20%7C%207634%20%7C%204106%20%7C%206479%20%7C%204301-48697a.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6e6557.svg)](LICENSE)
 
-`c-esp` is a standalone, zero-allocation, **Sans-IO IPsec Encapsulating Security Payload (ESP)** data-plane, Security Association (SA) lifecycle, and **RFC 4301 Security Policy Database (SPD)** engine implemented in strict ISO C11 (`-std=c11 -Wall -Wextra -Werror -Wpedantic`).
+`c-esp` is a standalone, zero-allocation, **Sans-IO IPsec Encapsulating Security Payload (ESP)** data-plane, **RFC 4301 Security Policy Database (SPD)**, and optional **RFC 7296 IKEv2 + Post-Quantum X-Wing (`ML-KEM-768 + X25519`)** control-plane engine implemented in strict ISO C11 (`-std=c11 -Wall -Wextra -Werror -Wpedantic`).
 
-It separates cryptographic packet framing, dual constant-time AEAD backends (**RFC 7634 ChaCha20-Poly1305** and **RFC 4106 AES-256-GCM**), two-phase anti-replay protection, and deterministic SA rollover from operating system sockets, timers, and heap allocators, running identically on bare-metal/RTOS targets and high-throughput userspace network paths.
+It separates cryptographic packet framing, dual constant-time AEAD backends (**RFC 7634 ChaCha20-Poly1305** and **RFC 4106 AES-256-GCM**), two-phase anti-replay protection, deterministic SA rollover, and automatic IKEv2 SA establishment from operating system sockets, timers, and heap allocators, running identically on bare-metal/RTOS targets and high-throughput userspace network paths.
 
 ---
 
@@ -110,25 +110,43 @@ It separates cryptographic packet framing, dual constant-time AEAD backends (**R
 
 ---
 
+## Sans-IO IKEv2 + Post-Quantum X-Wing Control Plane (`libcesp_ike.a`)
+
+Packaged as a separate static library (`build/libcesp_ike.a`) so pure data-plane users keep `build/libcesp.a` untouched, the IKEv2 control plane automatically drives `esp_sa_install()`, `esp_sa_rekey()`, `esp_context_set_crypto()`, and `esp_spd_t` rule updates with zero heap allocations and zero OS symbols:
+
+* **RFC 7296 Wire-Standard Exchanges:** Full `SA` Proposal/Transform substructures (§3.3), `KE`, `NONCE`, `IDi`/`IDr`, `AUTH` (PSK with freestanding `PRF_HMAC_SHA2_256` / RFC 4868), `TSi`/`TSr` (§3.13), AEAD `SK` framing (RFC 5282 / 7634 / 4106), `CREATE_CHILD_SA` PFS rekeying with `N(REKEY_SA)`, and `INFORMATIONAL` delete.
+* **Crypto-Agile Key Exchange (`third_party/c-xwing`):** Supports **X-Wing (`ML-KEM-768 + X25519`)** hybrid PQ KEM, standalone **FIPS 203 ML-KEM-768**, and **RFC 8031 raw X25519** (for direct classical interop with strongSwan and standard IKEv2 peers).
+* **Liveness, Retransmission & Protocol Hardening:** `esp_ike_poll()` provides exponential-backoff request retransmission (§2.1), idle Dead Peer Detection probes (§2.4), and `ESP_IKE_EVENT_PEER_DEAD` key wipe; enforces RFC 7296 §2.5 critical payload bits and emits standard error `NOTIFY` replies (`NO_PROPOSAL_CHOSEN`, `INVALID_KE_PAYLOAD`, `AUTHENTICATION_FAILED`, `TS_UNACCEPTABLE`, `UNSUPPORTED_CRITICAL_PAYLOAD`).
+* **Traffic Selector Narrowing & SPD Binding (RFC 7296 §2.9):** Intersects proposed IPv4/port/protocol ranges and automatically installs or updates the matching `ESP_SPD_PROTECT` rule in an attached `esp_spd_t`.
+* **Live Reference Interop Verified:** Tested live over UDP/500 against **strongSwan 5.9.13 (`charon` + `swanctl`)** for both `AES_GCM_16-256` and `CHACHA20_POLY1305` (`IKE_SA_INIT` → `IKE_AUTH` → live DPD → `CREATE_CHILD_SA` + `N(REKEY_SA)` rollover → `INFORMATIONAL DELETE`), plus **TShark 4.2.2** live decryption of both `IKE_AUTH` `SK` payloads and ESP frames.
+
+---
+
 ## Build & Verification Gates
 
 ```bash
-# 1. Build static library (build/libcesp.a) and examples
+# Clone with the c-xwing submodule
+git clone --recurse-submodules https://github.com/gcpino/c-esp.git
+
+# 1. Build static libraries (build/libcesp.a + build/libcesp_ike.a) and examples
 make all
 
-# 2. Run RFC 8439, RFC 7634 App A, RFC 4106 AES-GCM, RFC 6479 ESN, SA rollover & RFC 4301 SPD tests
+# 2. Run ESP RFC vectors, ESN/replay, SA rollover, RFC 4301 SPD, and IKEv2 + X-Wing suites
 make test
 
-# 3. Verify zero dynamic memory allocation or OS symbols in build/libcesp.a
+# 3. Verify zero dynamic memory allocation or OS symbols in BOTH libcesp.a and libcesp_ike.a
 make symbol-check
 
-# 4. Run dudect timing analysis (|t| <= 4.5), Valgrind ctgrind taint check, and ASan/UBSan suite
+# 4. Run end-to-end Sans-IO X-Wing IKEv2 + auto-SA + soft-lifetime PQ-PFS rekey demo
+./build/ikev2_pq_demo
+
+# 5. Run dudect timing analysis (|t| <= 4.5), Valgrind ctgrind taint check, and ASan/UBSan suite
 make ct-check
 
-# 5. Generate DLT_RAW IPv4/ESP PCAP capture + Wireshark keyfile and run cpb + channel benchmark
+# 6. Generate DLT_RAW IPv4/ESP PCAP capture + Wireshark keyfile and run cpb + channel benchmark
 make pcap benchmark
 
-# 6. Build and run Clang libFuzzer + ASan/UBSan harness
+# 7. Build and run Clang libFuzzer + ASan/UBSan harness
 make fuzz && ./build/fuzz_esp_decrypt -max_total_time=10
 ```
 
@@ -136,9 +154,10 @@ make fuzz && ./build/fuzz_esp_decrypt -max_total_time=10
 
 ## Repository Structure & Traceability
 
-* `include/esp/` — Freestanding C11 public headers (`esp.h`, `esp_types.h`, `esp_crypto.h`, `esp_replay.h`, `esp_spd.h`, `esp_trace.h`).
-* `src/` — Zero-dependency C11 implementation (`esp_crypto.c`, `esp_crypto_aes_gcm.c`, `esp_replay.c`, `esp_packet.c`, `esp_session.c`, `esp_spd.c`, `esp_trace.c`).
-* `tests/` — RFC test vectors (`test_rfc_vectors.c`), ESN & anti-replay torture tests (`test_replay_esn.c`), SA lifecycle & rollover tests (`test_rekey_fsm.c`), RFC 4301 SPD selector tests (`test_spd.c`), `dudect` harness (`test_ct_dudect.c`), Valgrind `ctgrind` taint harness (`test_ct_valgrind.c`), and channel/throughput simulator (`sim_channel.c`).
+* `include/esp/` — Freestanding C11 public headers (`esp.h`, `esp_types.h`, `esp_crypto.h`, `esp_replay.h`, `esp_spd.h`, `esp_trace.h`, `esp_ikev2.h`).
+* `src/` — Zero-dependency ESP data-plane (`esp_crypto.c`, `esp_crypto_aes_gcm.c`, `esp_replay.c`, `esp_packet.c`, `esp_session.c`, `esp_spd.c`, `esp_trace.c`) and Sans-IO IKEv2 control-plane (`src/ike/esp_ikev2.c`).
+* `third_party/c-xwing/` — Git submodule providing freestanding C11 X-Wing (`ML-KEM-768 + X25519`), ML-KEM-768, and X25519 primitives.
+* `tests/` — RFC test vectors (`test_rfc_vectors.c`), ESN & anti-replay torture tests (`test_replay_esn.c`), SA lifecycle & rollover tests (`test_rekey_fsm.c`), RFC 4301 SPD selector tests (`test_spd.c`), IKEv2 + X-Wing + DPD + TS narrowing tests (`test_ikev2.c`), `dudect` harness (`test_ct_dudect.c`), Valgrind `ctgrind` taint harness (`test_ct_valgrind.c`), and channel/throughput simulator (`sim_channel.c`).
 * `fuzz/` — `libFuzzer` + AddressSanitizer/UndefinedBehaviorSanitizer harness (`fuzz_esp_decrypt.c`).
-* `examples/` — Freestanding memory-ring loopback (`baremetal_loopback.c`) and RFC 3948 UDP-encapsulated ESP + Linux `/dev/net/tun` tunnel (`linux_udp_tun.c`).
+* `examples/` — Freestanding memory-ring loopback (`baremetal_loopback.c`), RFC 3948 UDP-encapsulated ESP + Linux `/dev/net/tun` tunnel (`linux_udp_tun.c`), and end-to-end X-Wing IKEv2 auto-SA demo (`ikev2_pq_demo.c`).
 * [`docs/TRACEABILITY.md`](docs/TRACEABILITY.md) — DO-178C-style requirements-to-test traceability matrix.

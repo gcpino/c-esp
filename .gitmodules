@@ -1,0 +1,3 @@
+[submodule "third_party/c-xwing"]
+	path = third_party/c-xwing
+	url = https://github.com/gcpino/c-xwing.git
