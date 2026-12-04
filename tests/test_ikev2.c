@@ -637,6 +637,109 @@ static void test_ts_narrowing_and_spd_binding(void) {
     printf("[PASS] RFC 7296 §2.9 Traffic Selector narrowing + auto SPD rule binding & rekey update\n");
 }
 
+static void test_natt_udp4500_keepalive_and_detection(void) {
+    static const uint8_t psk[]  = "natt-udp4500-shared-secret";
+    static const uint8_t id_a[] = "pico2.behind-nat";
+    static const uint8_t id_b[] = "vps.gateway";
+
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    det_rng_t rng_a = {0x4500112233445566ULL};
+    det_rng_t rng_b = {0x6655443322114500ULL};
+    esp_ike_config_t cfg_a, cfg_b;
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t m3[ESP_IKE_MAX_MSG_SIZE], m4[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u, l3 = 0u, l4 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    uint64_t now_ns = 1000000000ULL;
+    uint64_t deadline = 0u;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b");
+
+    /* Initiator behind home NAT (192.168.1.50:4500 -> sees VPS 203.0.113.10:4500) */
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role         = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead         = ESP_IKE_AEAD_CHACHA20_POLY1305;
+    cfg_a.kem          = ESP_IKE_KEM_XWING;
+    cfg_a.psk          = psk;
+    cfg_a.psk_len      = sizeof(psk) - 1u;
+    cfg_a.local_id     = id_a;
+    cfg_a.local_id_len = sizeof(id_a) - 1u;
+    cfg_a.peer_id      = id_b;
+    cfg_a.peer_id_len  = sizeof(id_b) - 1u;
+    cfg_a.enable_natt  = 1u;
+    cfg_a.local_ip     = 0xC0A80132u; /* 192.168.1.50 (private LAN IP) */
+    cfg_a.local_port   = 4500u;
+    cfg_a.peer_ip      = 0xCB00710Au; /* 203.0.113.10 (VPS public IP) */
+    cfg_a.peer_port    = 4500u;
+    cfg_a.rng          = det_rng;
+    cfg_a.rng_ctx      = &rng_a;
+
+    /* Responder on VPS sees Initiator's NATted public IP 198.51.100.77:51234 */
+    cfg_b              = cfg_a;
+    cfg_b.role         = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id     = id_b;
+    cfg_b.local_id_len = sizeof(id_b) - 1u;
+    cfg_b.peer_id      = id_a;
+    cfg_b.peer_id_len  = sizeof(id_a) - 1u;
+    cfg_b.local_ip     = 0xCB00710Au; /* 203.0.113.10 */
+    cfg_b.local_port   = 4500u;
+    cfg_b.peer_ip      = 0xC633644Du; /* 198.51.100.77 (NATted source) */
+    cfg_b.peer_port    = 51234u;
+    cfg_b.rng_ctx      = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "init b");
+
+    /* 1. IKE_SA_INIT with 4-byte 0x00000000 Non-ESP Marker + NAT_DETECTION notifies */
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "initiate");
+    CHECK(esp_ike_is_natt_ike(m1, l1) == 1, "m1 has 4-byte 0x00000000 Non-ESP marker");
+
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "r init");
+    CHECK(esp_ike_is_natt_ike(m2, l2) == 1, "m2 has Non-ESP marker");
+    CHECK(ike_b.nat_detected_peer == 1u && ike_b.nat_detected_local == 0u,
+          "responder detected peer behind NAT");
+
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK, "i auth");
+    CHECK(esp_ike_is_natt_ike(m3, l3) == 1, "m3 has Non-ESP marker");
+    CHECK(ike_a.nat_detected_local == 1u && ike_a.nat_detected_peer == 0u,
+          "initiator detected local NAT");
+
+    CHECK(esp_ike_recv(&ike_b, m3, l3, now_ns, m4, sizeof(m4), &l4, &ev) == ESP_IKE_OK, "r auth");
+    CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED && esp_ike_is_natt_ike(m4, l4) == 1, "r est + marker");
+
+    CHECK(esp_ike_recv(&ike_a, m4, l4, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK, "i est");
+    CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED, "i est");
+
+    /* 2. ESP packet on shared UDP/4500 demuxes as ESP (not IKE) */
+    {
+        uint8_t esp_pkt[128];
+        size_t flen = 0u;
+        esp_event_t esp_ev = ESP_EVENT_NONE;
+        memcpy(esp_pkt + ESP_HDR_SIZE, "udp4500-esp", 11u);
+        CHECK(esp_encrypt_in_place(&esp_a, esp_pkt, sizeof(esp_pkt), ESP_HDR_SIZE, 11u,
+                                   59u, now_ns, &flen, &esp_ev) == ESP_OK, "esp tx");
+        CHECK(esp_ike_is_natt_ike(esp_pkt, flen) == 0, "ESP packet demuxes as non-IKE");
+    }
+
+    /* 3. Advance 20s -> esp_ike_poll() emits 1-byte 0xFF NAT keepalive */
+    now_ns += ESP_IKE_DEFAULT_NAT_KA_NS;
+    CHECK(esp_ike_poll(&ike_a, now_ns, &deadline, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "nat ka poll");
+    CHECK(ev == ESP_IKE_EVENT_NAT_KEEPALIVE && l1 == 1u && m1[0] == 0xFFu, "1-byte 0xFF keepalive");
+    CHECK(esp_ike_is_natt_ike(m1, l1) == 1, "0xFF keepalive demuxes to IKE handler");
+    CHECK(deadline == now_ns + ESP_IKE_DEFAULT_NAT_KA_NS, "next keepalive deadline = +20s");
+
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "r recv ka");
+    CHECK(ev == ESP_IKE_EVENT_NAT_KEEPALIVE && l2 == 0u, "responder consumed 0xFF keepalive");
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] RFC 3948 NAT-T (UDP/4500 Non-ESP marker, NAT_DETECTION SHA-1, 0xFF keepalive)\n");
+}
+
 int main(void) {
     run_handshake_suite(ESP_IKE_AEAD_CHACHA20_POLY1305, ESP_IKE_KEM_XWING,
                         "X-Wing + ChaCha20-Poly1305");
@@ -651,6 +754,7 @@ int main(void) {
     test_dpd_and_retransmission();
     test_notify_critical_and_rekey_sa();
     test_ts_narrowing_and_spd_binding();
+    test_natt_udp4500_keepalive_and_detection();
     printf("ALL IKEV2 + X-WING TESTS PASSED\n");
     return 0;
 }

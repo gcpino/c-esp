@@ -44,6 +44,15 @@ extern "C" {
 /** @brief Default maximum retransmit attempts before declaring peer dead. */
 #define ESP_IKE_DEFAULT_MAX_RETX  5u
 
+/** @brief RFC 3948 Non-ESP Marker size (4 zero bytes) prepended to IKEv2 on UDP/4500. */
+#define ESP_IKE_NATT_MARKER_SIZE  4u
+
+/** @brief RFC 3948 §2.3 NAT-T keepalive 1-byte payload value (0xFF). */
+#define ESP_IKE_NAT_KEEPALIVE_BYTE 0xFFu
+
+/** @brief Default RFC 3948 NAT keepalive interval (20 seconds in nanoseconds). */
+#define ESP_IKE_DEFAULT_NAT_KA_NS 20000000000ULL
+
 /** @brief IKEv2 Exchange Types (RFC 7296 §3.1). */
 typedef enum {
     ESP_IKE_EXCH_SA_INIT         = 34u,
@@ -77,6 +86,8 @@ typedef enum {
     ESP_IKE_NOTIFY_INVALID_KE_PAYLOAD           = 17u,
     ESP_IKE_NOTIFY_AUTHENTICATION_FAILED        = 24u,
     ESP_IKE_NOTIFY_TS_UNACCEPTABLE              = 38u,
+    ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP      = 16388u,
+    ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP = 16389u,
     ESP_IKE_NOTIFY_REKEY_SA                     = 16393u
 } esp_ike_notify_t;
 
@@ -144,7 +155,8 @@ typedef enum {
     ESP_IKE_EVENT_RETRANSMIT       = 4, /**< `esp_ike_poll()` emitted a retransmitted request. */
     ESP_IKE_EVENT_DPD_SENT         = 5, /**< `esp_ike_poll()` emitted a DPD liveness probe. */
     ESP_IKE_EVENT_DPD_OK           = 6, /**< Peer answered our DPD probe; link confirmed live. */
-    ESP_IKE_EVENT_PEER_DEAD        = 7  /**< Max retransmits exceeded; IKE & ESP contexts wiped. */
+    ESP_IKE_EVENT_PEER_DEAD        = 7, /**< Max retransmits exceeded; IKE & ESP contexts wiped. */
+    ESP_IKE_EVENT_NAT_KEEPALIVE    = 8  /**< 1-byte 0xFF RFC 3948 NAT keepalive sent or received. */
 } esp_ike_event_t;
 
 /**
@@ -186,6 +198,12 @@ typedef struct {
     uint64_t          retransmit_base_ns; /**< Base retransmit timeout in ns (0 = disabled). */
     uint8_t           max_retransmits;  /**< Max retransmits before PEER_DEAD (0 = default 5). */
     uint64_t          dpd_interval_ns;  /**< Idle DPD liveness probe interval in ns (0 = disabled). */
+    uint8_t           enable_natt;      /**< 1 to enable RFC 3948 NAT-T (UDP/4500 marker + NAT_DETECTION). */
+    uint32_t          local_ip;         /**< Local IPv4 address (host order) for NAT_DETECTION hash. */
+    uint16_t          local_port;       /**< Local UDP port (host order, e.g. 4500) for NAT_DETECTION. */
+    uint32_t          peer_ip;          /**< Peer IPv4 address (host order) for NAT_DETECTION hash. */
+    uint16_t          peer_port;        /**< Peer UDP port (host order, e.g. 4500) for NAT_DETECTION. */
+    uint64_t          nat_keepalive_interval_ns; /**< NAT keepalive interval (0 = 20s when enable_natt=1). */
     esp_ike_rng_fn    rng;              /**< CSPRNG callback. */
     void             *rng_ctx;          /**< Opaque context passed to `rng`. */
 } esp_ike_config_t;
@@ -252,16 +270,25 @@ typedef struct {
     esp_sa_lifetime_t  child_lifetime;
     uint64_t           rekey_overlap_ns;
 
-    /* Sans-IO Retransmission & DPD timer state */
+    /* Sans-IO Retransmission, DPD & NAT-T (RFC 3948) state */
     uint64_t           retransmit_base_ns;
     uint64_t           dpd_interval_ns;
+    uint64_t           nat_keepalive_interval_ns;
     uint64_t           last_tx_ns;
     uint64_t           last_rx_ns;
+    uint64_t           last_nat_ka_ns;
     uint64_t           next_retransmit_ns;
     uint8_t            max_retransmits;
     uint8_t            retransmit_count;
     uint8_t            awaiting_reply;
     uint8_t            dpd_pending;
+    uint8_t            enable_natt;
+    uint8_t            nat_detected_local;
+    uint8_t            nat_detected_peer;
+    uint32_t           local_ip;
+    uint16_t           local_port;
+    uint32_t           peer_ip;
+    uint16_t           peer_port;
     uint32_t           dpd_msg_id;
     uint8_t            last_tx_buf[ESP_IKE_MAX_MSG_SIZE];
     size_t             last_tx_len;
@@ -293,6 +320,13 @@ typedef struct {
     /* Counters for observability */
     uint32_t           rekey_count;
 } esp_ike_ctx_t;
+
+/**
+ * @brief Demux helper for a shared RFC 3948 UDP/4500 socket.
+ * @return 1 if `udp_payload` is an IKEv2 message (4-byte 0x00000000 Non-ESP Marker) or
+ *         1-byte 0xFF NAT keepalive, 0 if it is an ESP packet (SPI >= 256).
+ */
+int esp_ike_is_natt_ike(const uint8_t *udp_payload, size_t len);
 
 /**
  * @brief Compute the RFC 7296 §2.9 intersection (narrowing) of two IPv4 Traffic Selectors.

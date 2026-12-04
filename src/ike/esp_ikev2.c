@@ -278,6 +278,102 @@ static void prf_plus(const uint8_t key[32], const uint8_t *seed, size_t seed_len
 }
 
 /* --------------------------------------------------------------------------
+ * Freestanding SHA-1 for RFC 7296 §2.23 NAT_DETECTION_*_IP (20-byte digest)
+ * -------------------------------------------------------------------------- */
+
+static uint32_t rotl32(uint32_t x, uint32_t n) {
+    return (x << n) | (x >> (32u - n));
+}
+
+static void sha1_22bytes(const uint8_t msg[22], uint8_t out[20]) {
+    uint8_t block[64];
+    uint32_t w[80];
+    uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu,
+             h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
+    uint32_t a, b, c, d, e;
+    size_t i;
+
+    memset(block, 0, sizeof(block));
+    memcpy(block, msg, 22u);
+    block[22] = 0x80u;
+    store_be64(block + 56u, 22u * 8u);
+
+    for (i = 0u; i < 16u; ++i) {
+        w[i] = load_be32(block + i * 4u);
+    }
+    for (i = 16u; i < 80u; ++i) {
+        w[i] = rotl32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+    }
+
+    a = h0; b = h1; c = h2; d = h3; e = h4;
+    for (i = 0u; i < 80u; ++i) {
+        uint32_t f, k, tmp;
+        if (i < 20u) {
+            f = (b & c) | ((~b) & d);
+            k = 0x5A827999u;
+        } else if (i < 40u) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1u;
+        } else if (i < 60u) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDCu;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6u;
+        }
+        tmp = rotl32(a, 5u) + f + e + k + w[i];
+        e = d; d = c; c = rotl32(b, 30u); b = a; a = tmp;
+    }
+
+    store_be32(out +  0u, h0 + a);
+    store_be32(out +  4u, h1 + b);
+    store_be32(out +  8u, h2 + c);
+    store_be32(out + 12u, h3 + d);
+    store_be32(out + 16u, h4 + e);
+}
+
+/* RFC 7296 §2.23: SHA-1(SPI_I | SPI_R | IPv4_BE | Port_BE) */
+static void compute_nat_detection_hash(uint64_t spi_i, uint64_t spi_r,
+                                       uint32_t ip_host, uint16_t port_host,
+                                       uint8_t out[20]) {
+    uint8_t buf[22];
+    store_be64(buf +  0u, spi_i);
+    store_be64(buf +  8u, spi_r);
+    store_be32(buf + 16u, ip_host);
+    store_be16(buf + 20u, port_host);
+    sha1_22bytes(buf, out);
+}
+
+static esp_ike_err_t natt_prepend_marker(const esp_ike_ctx_t *ike,
+                                         uint8_t *buf, size_t cap, size_t *len) {
+    if (!ike->enable_natt || buf == NULL || len == NULL || *len == 0u) {
+        return ESP_IKE_OK;
+    }
+    if (*len + ESP_IKE_NATT_MARKER_SIZE > cap) {
+        return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+    }
+    memmove(buf + ESP_IKE_NATT_MARKER_SIZE, buf, *len);
+    memset(buf, 0, ESP_IKE_NATT_MARKER_SIZE);
+    *len += ESP_IKE_NATT_MARKER_SIZE;
+    return ESP_IKE_OK;
+}
+
+int esp_ike_is_natt_ike(const uint8_t *udp_payload, size_t len) {
+    if (udp_payload == NULL) {
+        return 0;
+    }
+    if (len == 1u && udp_payload[0] == ESP_IKE_NAT_KEEPALIVE_BYTE) {
+        return 1;
+    }
+    if (len >= ESP_IKE_NATT_MARKER_SIZE &&
+        udp_payload[0] == 0u && udp_payload[1] == 0u &&
+        udp_payload[2] == 0u && udp_payload[3] == 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
  * Crypto & Key Exchange Dispatch
  * -------------------------------------------------------------------------- */
 
@@ -1025,6 +1121,20 @@ static void parse_notify_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t bo
         ike->rekeyed_peer_spi = load_be32(body + 4u);
     } else if (ntype == (uint16_t)ESP_IKE_NOTIFY_INVALID_KE_PAYLOAD && (body_len - data_off) >= 2u) {
         ike->peer_preferred_kem = load_be16(body + data_off);
+    } else if (ntype == (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP && (body_len - data_off) == 20u) {
+        uint8_t expected[20];
+        uint64_t r_spi = (ike->state == ESP_IKE_STATE_IDLE) ? 0u : ike->spi_r;
+        compute_nat_detection_hash(ike->spi_i, r_spi, ike->peer_ip, ike->peer_port, expected);
+        if (!esp_ct_memeq(body + data_off, expected, 20u)) {
+            ike->nat_detected_peer = 1u;
+        }
+    } else if (ntype == (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP && (body_len - data_off) == 20u) {
+        uint8_t expected[20];
+        uint64_t r_spi = (ike->state == ESP_IKE_STATE_IDLE) ? 0u : ike->spi_r;
+        compute_nat_detection_hash(ike->spi_i, r_spi, ike->local_ip, ike->local_port, expected);
+        if (!esp_ct_memeq(body + data_off, expected, 20u)) {
+            ike->nat_detected_local = 1u;
+        }
     }
 }
 
@@ -1067,10 +1177,18 @@ esp_ike_err_t esp_ike_init(esp_ike_ctx_t *ike, esp_context_t *esp, const esp_ike
     ike->remote_ts             = normalize_ts(&cfg->remote_ts);
     ike->child_lifetime        = cfg->child_lifetime;
     ike->rekey_overlap_ns      = cfg->rekey_overlap_ns;
-    ike->retransmit_base_ns    = cfg->retransmit_base_ns;
-    ike->max_retransmits       = (cfg->max_retransmits == 0u) ? ESP_IKE_DEFAULT_MAX_RETX : cfg->max_retransmits;
-    ike->dpd_interval_ns       = cfg->dpd_interval_ns;
-    ike->rng                   = cfg->rng;
+    ike->retransmit_base_ns        = cfg->retransmit_base_ns;
+    ike->max_retransmits           = (cfg->max_retransmits == 0u) ? ESP_IKE_DEFAULT_MAX_RETX : cfg->max_retransmits;
+    ike->dpd_interval_ns           = cfg->dpd_interval_ns;
+    ike->enable_natt               = cfg->enable_natt ? 1u : 0u;
+    ike->local_ip                  = cfg->local_ip;
+    ike->local_port                = (cfg->local_port == 0u && ike->enable_natt) ? 4500u : cfg->local_port;
+    ike->peer_ip                   = cfg->peer_ip;
+    ike->peer_port                 = (cfg->peer_port == 0u && ike->enable_natt) ? 4500u : cfg->peer_port;
+    ike->nat_keepalive_interval_ns = (cfg->nat_keepalive_interval_ns == 0u && ike->enable_natt)
+                                         ? ESP_IKE_DEFAULT_NAT_KA_NS
+                                         : cfg->nat_keepalive_interval_ns;
+    ike->rng                       = cfg->rng;
     ike->rng_ctx               = cfg->rng_ctx;
 
     memcpy(ike->psk,      cfg->psk,      cfg->psk_len);
@@ -1099,7 +1217,9 @@ esp_ike_err_t esp_ike_initiate(esp_ike_ctx_t *ike, uint8_t *out_buf, size_t out_
     uint8_t seed[XW_KEM_MAX_SEED_BYTES];
     uint8_t pk[XW_KEM_MAX_PK_BYTES];
     uint8_t sa_body[64];
-    size_t sa_body_len, sa_pl_len, ke_pl_len, ni_pl_len, pk_len, total, off;
+    uint8_t nat_src[20], nat_dst[20];
+    size_t sa_body_len, sa_pl_len, ke_pl_len, ni_pl_len, nat_pl_len, pk_len, total, off;
+    esp_ike_err_t err;
 
     if (ike == NULL || out_buf == NULL || out_len == NULL) {
         return ESP_IKE_ERR_INVALID_ARG;
@@ -1113,9 +1233,10 @@ esp_ike_err_t esp_ike_initiate(esp_ike_ctx_t *ike, uint8_t *out_buf, size_t out_
     sa_pl_len   = IKE_PL_HDR_SIZE + sa_body_len;
     ke_pl_len   = IKE_PL_HDR_SIZE + 4u + pk_len;
     ni_pl_len   = IKE_PL_HDR_SIZE + ESP_IKE_NONCE_SIZE;
-    total       = ESP_IKE_HDR_SIZE + sa_pl_len + ke_pl_len + ni_pl_len;
+    nat_pl_len  = ike->enable_natt ? (2u * (IKE_PL_HDR_SIZE + 4u + 20u)) : 0u;
+    total       = ESP_IKE_HDR_SIZE + sa_pl_len + ke_pl_len + ni_pl_len + nat_pl_len;
 
-    if (out_cap < total) {
+    if (out_cap < total + (ike->enable_natt ? ESP_IKE_NATT_MARKER_SIZE : 0u)) {
         return ESP_IKE_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -1151,16 +1272,36 @@ esp_ike_err_t esp_ike_initiate(esp_ike_ctx_t *ike, uint8_t *out_buf, size_t out_
     memcpy(out_buf + off + 4u, pk, pk_len);
     off += 4u + pk_len;
 
-    off += write_pl_hdr(out_buf + off, (uint8_t)ESP_IKE_PAYLOAD_NONE, (uint16_t)ni_pl_len);
+    off += write_pl_hdr(out_buf + off,
+                        ike->enable_natt ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                        (uint16_t)ni_pl_len);
     memcpy(out_buf + off, ike->nonce_i, ESP_IKE_NONCE_SIZE);
+    off += ESP_IKE_NONCE_SIZE;
 
+    if (ike->enable_natt) {
+        compute_nat_detection_hash(ike->spi_i, 0u, ike->local_ip, ike->local_port, nat_src);
+        compute_nat_detection_hash(ike->spi_i, 0u, ike->peer_ip,  ike->peer_port,  nat_dst);
+        off += write_notify_payload(out_buf + off, (uint8_t)ESP_IKE_PAYLOAD_NOTIFY,
+                                    IKE_PROTO_NONE, NULL, 0u,
+                                    (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP, nat_src, 20u);
+        (void)write_notify_payload(out_buf + off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                   IKE_PROTO_NONE, NULL, 0u,
+                                   (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP, nat_dst, 20u);
+    }
+
+    /* Transcript AUTH hash covers raw IKEv2 message WITHOUT the 4-byte Non-ESP marker */
     hmac_sha256_update(&ike->auth_i_hmac, out_buf, total);
 
-    cache_tx_request(ike, out_buf, total, 0u);
+    *out_len = total;
+    err = natt_prepend_marker(ike, out_buf, out_cap, out_len);
+    if (err != ESP_IKE_OK) {
+        return err;
+    }
+
+    cache_tx_request(ike, out_buf, *out_len, 0u);
     ike->next_tx_msg_id = 1u;
     ike->next_rx_msg_id = 0u;
     ike->state          = ESP_IKE_STATE_INIT_SENT;
-    *out_len            = total;
     return ESP_IKE_OK;
 }
 
@@ -1273,8 +1414,9 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
     sa_pl_len   = IKE_PL_HDR_SIZE + sa_body_len;
     ke_pl_len   = IKE_PL_HDR_SIZE + 4u + ct_len;
     nr_pl_len   = IKE_PL_HDR_SIZE + ESP_IKE_NONCE_SIZE;
-    total       = ESP_IKE_HDR_SIZE + sa_pl_len + ke_pl_len + nr_pl_len;
-    if (out_cap < total) {
+    total       = ESP_IKE_HDR_SIZE + sa_pl_len + ke_pl_len + nr_pl_len +
+                  (ike->enable_natt ? (2u * (IKE_PL_HDR_SIZE + 4u + 20u)) : 0u);
+    if (out_cap < total + (ike->enable_natt ? ESP_IKE_NATT_MARKER_SIZE : 0u)) {
         return ESP_IKE_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -1315,8 +1457,23 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
     memcpy(out_buf + off + 4u, ct, ct_len);
     off += 4u + ct_len;
 
-    off += write_pl_hdr(out_buf + off, (uint8_t)ESP_IKE_PAYLOAD_NONE, (uint16_t)nr_pl_len);
+    off += write_pl_hdr(out_buf + off,
+                        ike->enable_natt ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                        (uint16_t)nr_pl_len);
     memcpy(out_buf + off, ike->nonce_r, ESP_IKE_NONCE_SIZE);
+    off += ESP_IKE_NONCE_SIZE;
+
+    if (ike->enable_natt) {
+        uint8_t nat_src[20], nat_dst[20];
+        compute_nat_detection_hash(ike->spi_i, ike->spi_r, ike->local_ip, ike->local_port, nat_src);
+        compute_nat_detection_hash(ike->spi_i, ike->spi_r, ike->peer_ip,  ike->peer_port,  nat_dst);
+        off += write_notify_payload(out_buf + off, (uint8_t)ESP_IKE_PAYLOAD_NOTIFY,
+                                    IKE_PROTO_NONE, NULL, 0u,
+                                    (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP, nat_src, 20u);
+        (void)write_notify_payload(out_buf + off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                   IKE_PROTO_NONE, NULL, 0u,
+                                   (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP, nat_dst, 20u);
+    }
 
     hmac_sha256_update(&ike->auth_r_hmac, out_buf, total);
 
@@ -1325,7 +1482,7 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
     ike->next_tx_msg_id = 1u;
     ike->state          = ESP_IKE_STATE_INIT_DONE;
     *out_len            = total;
-    return ESP_IKE_OK;
+    return natt_prepend_marker(ike, out_buf, out_cap, out_len);
 }
 
 static esp_ike_err_t handle_sa_init_resp(esp_ike_ctx_t *ike,
@@ -1354,6 +1511,7 @@ static esp_ike_err_t handle_sa_init_resp(esp_ike_ctx_t *ike,
     if (load_be64(in_buf) != ike->spi_i) {
         return ESP_IKE_ERR_BAD_SPI;
     }
+    ike->spi_r = load_be64(in_buf + 8u);
 
     while (pl_type != (uint8_t)ESP_IKE_PAYLOAD_NONE) {
         uint8_t next_pl, pl_flags;
@@ -1481,6 +1639,11 @@ static esp_ike_err_t handle_sa_init_resp(esp_ike_ctx_t *ike,
     esp_secure_zero(inner, sizeof(inner));
     esp_secure_zero(auth_digest, sizeof(auth_digest));
 
+    if (err != ESP_IKE_OK) {
+        return err;
+    }
+
+    err = natt_prepend_marker(ike, out_buf, out_cap, out_len);
     if (err != ESP_IKE_OK) {
         return err;
     }
@@ -1718,11 +1881,12 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
     }
 
     ike->last_rx_ns     = now_ns;
+    ike->last_nat_ka_ns = now_ns;
     ike->next_rx_msg_id = 2u;
     ike->next_tx_msg_id = 2u;
     ike->state          = ESP_IKE_STATE_ESTABLISHED;
     *out_event          = ESP_IKE_EVENT_SA_ESTABLISHED;
-    return ESP_IKE_OK;
+    return natt_prepend_marker(ike, out_buf, out_cap, out_len);
 }
 
 static esp_ike_err_t handle_auth_resp(esp_ike_ctx_t *ike,
@@ -1859,6 +2023,7 @@ static esp_ike_err_t handle_auth_resp(esp_ike_ctx_t *ike,
     }
 
     clear_tx_pending(ike, now_ns);
+    ike->last_nat_ka_ns = now_ns;
     ike->next_rx_msg_id = 2u;
     ike->state          = ESP_IKE_STATE_ESTABLISHED;
     *out_event          = ESP_IKE_EVENT_SA_ESTABLISHED;
@@ -1951,6 +2116,11 @@ esp_ike_err_t esp_ike_rekey_child_sa(esp_ike_ctx_t *ike,
                            inner, inner_off, out_buf, out_cap, out_len);
     esp_secure_zero(inner, sizeof(inner));
 
+    if (err != ESP_IKE_OK) {
+        return err;
+    }
+
+    err = natt_prepend_marker(ike, out_buf, out_cap, out_len);
     if (err != ESP_IKE_OK) {
         return err;
     }
@@ -2162,7 +2332,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
     ike->next_rx_msg_id = msg_id + 1u;
     ike->rekey_count   += 1u;
     *out_event          = ESP_IKE_EVENT_CHILD_SA_REKEYED;
-    return ESP_IKE_OK;
+    return natt_prepend_marker(ike, out_buf, out_cap, out_len);
 }
 
 static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
@@ -2303,6 +2473,11 @@ esp_ike_err_t esp_ike_close(esp_ike_ctx_t *ike,
         return err;
     }
 
+    err = natt_prepend_marker(ike, out_buf, out_cap, out_len);
+    if (err != ESP_IKE_OK) {
+        return err;
+    }
+
     if (ike->esp != NULL) {
         esp_context_wipe(ike->esp);
     }
@@ -2344,6 +2519,10 @@ static esp_ike_err_t handle_informational(esp_ike_ctx_t *ike,
             err = build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_INFORMATIONAL, flags,
                                    msg_id, (uint8_t)ESP_IKE_PAYLOAD_NONE,
                                    NULL, 0u, out_buf, out_cap, out_len);
+            if (err != ESP_IKE_OK) {
+                return err;
+            }
+            err = natt_prepend_marker(ike, out_buf, out_cap, out_len);
             if (err != ESP_IKE_OK) {
                 return err;
             }
@@ -2442,8 +2621,13 @@ esp_ike_err_t esp_ike_poll(esp_ike_ctx_t *ike, uint64_t now_ns,
             if (err != ESP_IKE_OK) {
                 return err;
             }
-            ike->dpd_pending = 1u;
-            ike->dpd_msg_id  = ike->next_tx_msg_id;
+            err = natt_prepend_marker(ike, out_buf, out_cap, out_len);
+            if (err != ESP_IKE_OK) {
+                return err;
+            }
+            ike->dpd_pending    = 1u;
+            ike->dpd_msg_id     = ike->next_tx_msg_id;
+            ike->last_nat_ka_ns = now_ns;
             cache_tx_request(ike, out_buf, *out_len, now_ns);
             *out_event = ESP_IKE_EVENT_DPD_SENT;
             if (out_next_deadline_ns != NULL && ike->next_retransmit_ns > 0u) {
@@ -2451,8 +2635,28 @@ esp_ike_err_t esp_ike_poll(esp_ike_ctx_t *ike, uint64_t now_ns,
             }
             return ESP_IKE_OK;
         }
-        if (out_next_deadline_ns != NULL) {
+        if (out_next_deadline_ns != NULL && dpd_due < *out_next_deadline_ns) {
             *out_next_deadline_ns = dpd_due;
+        }
+    }
+
+    /* 3. RFC 3948 §2.3 NAT-T 1-byte 0xFF keepalive when established */
+    if (ike->state == ESP_IKE_STATE_ESTABLISHED &&
+        ike->enable_natt &&
+        ike->nat_keepalive_interval_ns > 0u) {
+        uint64_t ka_due = ike->last_nat_ka_ns + ike->nat_keepalive_interval_ns;
+        if (now_ns >= ka_due) {
+            if (out_buf == NULL || out_cap < 1u) {
+                return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+            }
+            out_buf[0]          = ESP_IKE_NAT_KEEPALIVE_BYTE;
+            *out_len            = 1u;
+            ike->last_nat_ka_ns = now_ns;
+            *out_event          = ESP_IKE_EVENT_NAT_KEEPALIVE;
+            ka_due              = now_ns + ike->nat_keepalive_interval_ns;
+        }
+        if (out_next_deadline_ns != NULL && ka_due < *out_next_deadline_ns) {
+            *out_next_deadline_ns = ka_due;
         }
     }
 
@@ -2478,6 +2682,20 @@ esp_ike_err_t esp_ike_recv(esp_ike_ctx_t *ike,
 
     *out_len   = 0u;
     *out_event = ESP_IKE_EVENT_NONE;
+
+    /* RFC 3948 §2.3 1-byte 0xFF NAT keepalive */
+    if (in_len == 1u && in_buf[0] == ESP_IKE_NAT_KEEPALIVE_BYTE) {
+        ike->last_rx_ns = now_ns;
+        *out_event      = ESP_IKE_EVENT_NAT_KEEPALIVE;
+        return ESP_IKE_OK;
+    }
+
+    /* RFC 3948 §2.2 strip 4-byte 0x00000000 Non-ESP Marker if present */
+    if (in_len >= ESP_IKE_NATT_MARKER_SIZE &&
+        in_buf[0] == 0u && in_buf[1] == 0u && in_buf[2] == 0u && in_buf[3] == 0u) {
+        in_buf += ESP_IKE_NATT_MARKER_SIZE;
+        in_len -= ESP_IKE_NATT_MARKER_SIZE;
+    }
 
     if (in_len < ESP_IKE_HDR_SIZE) {
         return ESP_IKE_ERR_MALFORMED;
