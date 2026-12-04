@@ -159,6 +159,74 @@ static int test_make_before_break_rollover_and_colliding_spi(void)
     return 0;
 }
 
+static int test_rapid_rekey_evicts_oldest_overlap(void)
+{
+    /* Simulate >4 consecutive inbound rekeys within a single overlap window
+     * (e.g. ~1 Gbps throughput rekeying faster than overlap_ns). */
+    enum { NUM_SAS = 6 };
+    esp_context_t rx;
+    esp_context_t tx[NUM_SAS];
+    ASSERT_TRUE(esp_context_init(&rx, 1u) == ESP_OK, "rx init");
+
+    const uint64_t overlap_ns = 100000ULL;
+    uint32_t spis[NUM_SAS];
+    uint8_t keys[NUM_SAS][32];
+    uint8_t salts[NUM_SAS][4];
+
+    for (size_t i = 0u; i < NUM_SAS; ++i) {
+        spis[i] = 0x30000100u + (uint32_t)i;
+        for (size_t b = 0u; b < 32u; ++b) {
+            keys[i][b] = (uint8_t)(0x40u + i * 17u + b);
+        }
+        for (size_t b = 0u; b < 4u; ++b) {
+            salts[i][b] = (uint8_t)(0x90u + i + b);
+        }
+        ASSERT_TRUE(esp_context_init(&tx[i], 1u) == ESP_OK, "tx init");
+        ASSERT_TRUE(esp_sa_install(&tx[i], ESP_DIR_OUTBOUND, spis[i],
+                                   keys[i], salts[i], NULL, 1000ULL + (uint64_t)i * 100ULL) == ESP_OK,
+                    "tx install");
+    }
+
+    ASSERT_TRUE(esp_sa_install(&rx, ESP_DIR_INBOUND, spis[0],
+                               keys[0], salts[0], NULL, 1000ULL) == ESP_OK,
+                "rx initial install");
+
+    /* Trigger 5 rapid rekeys (6 total SAs) well inside overlap_ns = 100000 */
+    for (size_t i = 1u; i < NUM_SAS; ++i) {
+        ASSERT_TRUE(esp_sa_rekey(&rx, ESP_DIR_INBOUND, spis[i],
+                                 keys[i], salts[i], NULL,
+                                 overlap_ns, 1000ULL + (uint64_t)i * 100ULL) == ESP_OK,
+                    "rapid inbound rekey must evict oldest DEPR_OVERLAP slot");
+    }
+
+    /* Oldest 2 SAs (0 and 1) must have been evicted -> ESP_ERR_NO_SA */
+    for (size_t i = 0u; i < 2u; ++i) {
+        uint8_t pkt[128] = {0};
+        size_t flen = 0u, off = 0u, plen = 0u;
+        uint8_t nh = 0u;
+        memcpy(pkt + ESP_HDR_SIZE, "EVICTED_PAYLOAD!", 16u);
+        ASSERT_TRUE(esp_encrypt_in_place(&tx[i], pkt, sizeof(pkt), ESP_HDR_SIZE, 16u,
+                                         17u, 2000ULL, &flen, NULL) == ESP_OK, "enc evicted");
+        ASSERT_TRUE(esp_decrypt_in_place(&rx, pkt, flen, 2000ULL, &off, &plen, &nh, NULL) == ESP_ERR_NO_SA,
+                    "evicted oldest overlap SA must be rejected with ESP_ERR_NO_SA");
+    }
+
+    /* Most recent 4 SAs (2, 3, 4 in DEPR_OVERLAP and 5 ACTIVE) must still decrypt cleanly */
+    for (size_t i = 2u; i < NUM_SAS; ++i) {
+        uint8_t pkt[128] = {0};
+        size_t flen = 0u, off = 0u, plen = 0u;
+        uint8_t nh = 0u;
+        memcpy(pkt + ESP_HDR_SIZE, "RETAINED_SA_PKT!", 16u);
+        ASSERT_TRUE(esp_encrypt_in_place(&tx[i], pkt, sizeof(pkt), ESP_HDR_SIZE, 16u,
+                                         17u, 2000ULL, &flen, NULL) == ESP_OK, "enc retained");
+        ASSERT_TRUE(esp_decrypt_in_place(&rx, pkt, flen, 2000ULL, &off, &plen, &nh, NULL) == ESP_OK,
+                    "retained active/overlap SA must still decrypt");
+        ASSERT_TRUE(memcmp(pkt + off, "RETAINED_SA_PKT!", 16u) == 0, "retained payload mismatch");
+    }
+
+    return 0;
+}
+
 int main(void)
 {
     if (test_soft_and_hard_lifetimes_and_key_wipe() != 0) {
@@ -167,6 +235,9 @@ int main(void)
     if (test_make_before_break_rollover_and_colliding_spi() != 0) {
         return 1;
     }
-    printf("[PASS] test_rekey_fsm: SA lifetimes, colliding SPI fallback, rollover, and key wipe verified.\n");
+    if (test_rapid_rekey_evicts_oldest_overlap() != 0) {
+        return 1;
+    }
+    printf("[PASS] test_rekey_fsm: SA lifetimes, colliding SPI fallback, rollover, rapid eviction, and key wipe verified.\n");
     return 0;
 }

@@ -110,7 +110,7 @@ Verification gates:
 - `third_party/c-xwing/` — freestanding X-Wing / ML-KEM-768 / X25519 submodule
 - `tests/` — RFC vectors, replay/ESN, rekey FSM, SPD, IKEv2, `dudect`, `ctgrind`, channel simulator
 - `fuzz/` — `libFuzzer` harnesses (`fuzz_esp_decrypt.c`, `fuzz_ikev2_recv.c`)
-- `examples/` — `baremetal_loopback.c`, `linux_udp_tun.c`, `ikev2_pq_demo.c`
+- `examples/` — `baremetal_loopback.c`, `linux_udp_tun.c`, `ikev2_pq_demo.c`, `win_wintun_vpn.c`
 - `docs/TRACEABILITY.md` — requirements-to-test matrix
 
 ## License

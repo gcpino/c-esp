@@ -237,6 +237,15 @@ esp_err_t esp_sa_rekey(esp_context_t *ctx, esp_dir_t dir, uint32_t new_spi,
         esp_trace_record(&ctx->trace, now_ns, new_spi, 0u, ESP_EVENT_SA_INSTALLED, ESP_OK);
         return ESP_OK;
     } else if (dir == ESP_DIR_INBOUND) {
+        /* Reclaim any DEPR_OVERLAP slots whose overlap deadline has already passed */
+        for (size_t i = 0u; i < ESP_SA_RING_SLOTS; ++i) {
+            if (ctx->rx_sa_ring[i].state == ESP_SA_DEPR_OVERLAP &&
+                ctx->rx_sa_ring[i].overlap_until_ns > 0ULL &&
+                now_ns >= ctx->rx_sa_ring[i].overlap_until_ns) {
+                esp_sa_expire_hard(&ctx->rx_sa_ring[i]);
+            }
+        }
+
         for (size_t i = 0u; i < ESP_SA_RING_SLOTS; ++i) {
             esp_sa_state_t st = ctx->rx_sa_ring[i].state;
             if ((st == ESP_SA_ACTIVE || st == ESP_SA_REKEYING_SOFT || st == ESP_SA_DEPR_OVERLAP) &&
@@ -257,7 +266,22 @@ esp_err_t esp_sa_rekey(esp_context_t *ctx, esp_dir_t dir, uint32_t new_spi,
 
         esp_sa_t *slot = esp_alloc_inbound_slot(ctx, new_spi);
         if (slot == NULL) {
-            return ESP_ERR_NO_SA;
+            /* High-throughput rekey burst (>4 rekeys within overlap_ns):
+             * evict and wipe the oldest retiring DEPR_OVERLAP slot. */
+            esp_sa_t *oldest = NULL;
+            for (size_t i = 0u; i < ESP_SA_RING_SLOTS; ++i) {
+                if (ctx->rx_sa_ring[i].state == ESP_SA_DEPR_OVERLAP) {
+                    if (oldest == NULL ||
+                        ctx->rx_sa_ring[i].overlap_until_ns < oldest->overlap_until_ns) {
+                        oldest = &ctx->rx_sa_ring[i];
+                    }
+                }
+            }
+            if (oldest == NULL) {
+                return ESP_ERR_NO_SA;
+            }
+            esp_sa_expire_hard(oldest);
+            slot = oldest;
         }
 
         /* Transition previously active inbound SAs to ESP_SA_DEPR_OVERLAP */
