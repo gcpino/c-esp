@@ -740,6 +740,157 @@ static void test_natt_udp4500_keepalive_and_detection(void) {
     printf("[PASS] RFC 3948 NAT-T (UDP/4500 Non-ESP marker, NAT_DETECTION SHA-1, 0xFF keepalive)\n");
 }
 
+static void test_rfc7383_fragmentation(void) {
+    static const uint8_t psk[]  = "rfc7383-pq-fragmentation-psk";
+    static const uint8_t id_a[] = "init.frag.example";
+    static const uint8_t id_b[] = "resp.frag.example";
+
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    det_rng_t rng_a = {0x7383111122223333ULL};
+    det_rng_t rng_b = {0x7383444455556666ULL};
+    esp_ike_config_t cfg_a, cfg_b;
+    uint8_t frags[ESP_IKE_MAX_FRAGS][ESP_IKE_MAX_MSG_SIZE];
+    size_t  flens[ESP_IKE_MAX_FRAGS];
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u, nfrags = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    uint64_t now_ns = 1000000000ULL;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b");
+
+    /* Combine RFC 7383 fragmentation (576 B IPv4 safe MTU) + RFC 3948 NAT-T + X-Wing PQ KEM */
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role          = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead          = ESP_IKE_AEAD_CHACHA20_POLY1305;
+    cfg_a.kem           = ESP_IKE_KEM_XWING;
+    cfg_a.psk           = psk;
+    cfg_a.psk_len       = sizeof(psk) - 1u;
+    cfg_a.local_id      = id_a;
+    cfg_a.local_id_len  = sizeof(id_a) - 1u;
+    cfg_a.peer_id       = id_b;
+    cfg_a.peer_id_len   = sizeof(id_b) - 1u;
+    cfg_a.enable_natt   = 1u;
+    cfg_a.local_ip      = 0x0A000001u;
+    cfg_a.local_port    = 4500u;
+    cfg_a.peer_ip       = 0x0A000002u;
+    cfg_a.peer_port     = 4500u;
+    cfg_a.max_frag_size = 576u;
+    cfg_a.rng           = det_rng;
+    cfg_a.rng_ctx       = &rng_a;
+
+    cfg_b              = cfg_a;
+    cfg_b.role         = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id     = id_b;
+    cfg_b.local_id_len = sizeof(id_b) - 1u;
+    cfg_b.peer_id      = id_a;
+    cfg_b.peer_id_len  = sizeof(id_a) - 1u;
+    cfg_b.local_ip     = 0x0A000002u;
+    cfg_b.peer_ip      = 0x0A000001u;
+    cfg_b.rng_ctx      = &rng_b;
+
+    /* Invalid max_frag_size (< 128) rejected */
+    cfg_a.max_frag_size = 64u;
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_ERR_INVALID_ARG, "reject tiny frag size");
+    cfg_a.max_frag_size = 576u;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "init b");
+
+    /* 1. Negotiate N(IKEV2_FRAGMENTATION_SUPPORTED) in IKE_SA_INIT */
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "initiate");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "r init");
+    CHECK(ike_b.frag_negotiated == 1u, "responder negotiated RFC 7383 fragmentation");
+
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "i auth");
+    CHECK(ike_a.frag_negotiated == 1u, "initiator negotiated RFC 7383 fragmentation");
+
+    /* Finish IKE_AUTH */
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "r auth");
+    CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED, "r established");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK, "i est");
+    CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED, "i established");
+
+    /* 2. CREATE_CHILD_SA with X-Wing (1216 B KE payload) -> MUST fragment into >= 3 SKF packets <= 576 B */
+    CHECK(esp_ike_rekey_child_sa(&ike_a, frags[0], sizeof(frags[0]), &flens[0]) == ESP_IKE_OK, "rekey frag 1");
+    CHECK(flens[0] <= 576u && esp_ike_is_natt_ike(frags[0], flens[0]) == 1, "frag 1 <= 576B + NAT-T");
+    CHECK(frags[0][ESP_IKE_NATT_MARKER_SIZE + 16u] == (uint8_t)ESP_IKE_PAYLOAD_SKF, "frag 1 is SKF (53)");
+
+    nfrags = 1u;
+    for (;;) {
+        size_t fl = 0u;
+        CHECK(esp_ike_next_fragment(&ike_a, frags[nfrags], sizeof(frags[nfrags]), &fl) == ESP_IKE_OK, "next frag");
+        if (fl == 0u) break;
+        CHECK(fl <= 576u && esp_ike_is_natt_ike(frags[nfrags], fl) == 1, "frag k <= 576B + NAT-T");
+        CHECK(frags[nfrags][ESP_IKE_NATT_MARKER_SIZE + 16u] == (uint8_t)ESP_IKE_PAYLOAD_SKF, "frag k is SKF");
+        flens[nfrags] = fl;
+        nfrags++;
+        CHECK(nfrags <= ESP_IKE_MAX_FRAGS, "frag count within bound");
+    }
+    CHECK(nfrags == 3u, "X-Wing CREATE_CHILD_SA splits into 3 fragments at 576 B MTU");
+
+    /* 3. Deliver out-of-order (frag 3, dup frag 3, tampered frag 2 [rejected!], frag 1, valid frag 2) */
+    CHECK(esp_ike_recv(&ike_b, frags[2], flens[2], now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rx frag 3");
+    CHECK(ev == ESP_IKE_EVENT_FRAGMENT_RECV && l2 == 0u, "frag 3 buffered");
+
+    CHECK(esp_ike_recv(&ike_b, frags[2], flens[2], now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rx dup frag 3");
+    CHECK(ev == ESP_IKE_EVENT_FRAGMENT_RECV && l2 == 0u, "dup frag 3 ignored");
+
+    /* Tampered fragment 2 must fail AEAD and NOT corrupt reassembly state */
+    frags[1][flens[1] - 1u] ^= 0x5Au;
+    CHECK(esp_ike_recv(&ike_b, frags[1], flens[1], now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_ERR_AUTH_FAILED,
+          "tampered frag 2 rejected by AEAD");
+    frags[1][flens[1] - 1u] ^= 0x5Au;
+
+    CHECK(esp_ike_recv(&ike_b, frags[0], flens[0], now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rx frag 1");
+    CHECK(ev == ESP_IKE_EVENT_FRAGMENT_RECV && l2 == 0u, "frag 1 buffered");
+
+    /* Final missing fragment 2 triggers reassembly and emits fragmented CREATE_CHILD_SA response! */
+    CHECK(esp_ike_recv(&ike_b, frags[1], flens[1], now_ns, frags[0], sizeof(frags[0]), &flens[0], &ev) == ESP_IKE_OK,
+          "rx frag 2 completes reassembly");
+    CHECK(ev == ESP_IKE_EVENT_CHILD_SA_REKEYED && flens[0] <= 576u, "responder rekeyed + resp frag 1 <= 576B");
+
+    nfrags = 1u;
+    for (;;) {
+        size_t fl = 0u;
+        CHECK(esp_ike_next_fragment(&ike_b, frags[nfrags], sizeof(frags[nfrags]), &fl) == ESP_IKE_OK, "resp next frag");
+        if (fl == 0u) break;
+        CHECK(fl <= 576u, "resp frag k <= 576B");
+        flens[nfrags] = fl;
+        nfrags++;
+    }
+    CHECK(nfrags == 3u, "X-Wing CREATE_CHILD_SA response splits into 3 fragments at 576 B MTU");
+
+    /* Deliver response fragments in reverse order (3, 2, 1) to Initiator */
+    CHECK(esp_ike_recv(&ike_a, frags[2], flens[2], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_FRAGMENT_RECV, "i rx resp frag 3");
+    CHECK(esp_ike_recv(&ike_a, frags[1], flens[1], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_FRAGMENT_RECV, "i rx resp frag 2");
+    CHECK(esp_ike_recv(&ike_a, frags[0], flens[0], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_CHILD_SA_REKEYED, "i rx resp frag 1 completes rekey");
+
+    /* 4. Verify ESP data traffic works under newly negotiated PQ-PFS keys */
+    {
+        uint8_t esp_pkt[128];
+        size_t flen = 0u, off = 0u, plen = 0u;
+        uint8_t nh = 0u;
+        esp_event_t esp_ev = ESP_EVENT_NONE;
+        memcpy(esp_pkt + ESP_HDR_SIZE, "rfc7383-pq-ok", 13u);
+        CHECK(esp_encrypt_in_place(&esp_a, esp_pkt, sizeof(esp_pkt), ESP_HDR_SIZE, 13u,
+                                   59u, now_ns, &flen, &esp_ev) == ESP_OK, "esp tx post-frag-rekey");
+        CHECK(esp_decrypt_in_place(&esp_b, esp_pkt, flen, now_ns, &off, &plen, &nh, &esp_ev) == ESP_OK,
+              "esp rx post-frag-rekey");
+        CHECK(plen == 13u && memcmp(esp_pkt + off, "rfc7383-pq-ok", 13u) == 0, "esp payload exact");
+    }
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] RFC 7383 IKEv2 Fragmentation (X-Wing 576B MTU + NAT-T + out-of-order + tamper reject)\n");
+}
+
 int main(void) {
     run_handshake_suite(ESP_IKE_AEAD_CHACHA20_POLY1305, ESP_IKE_KEM_XWING,
                         "X-Wing + ChaCha20-Poly1305");
@@ -755,6 +906,7 @@ int main(void) {
     test_notify_critical_and_rekey_sa();
     test_ts_narrowing_and_spd_binding();
     test_natt_udp4500_keepalive_and_detection();
+    test_rfc7383_fragmentation();
     printf("ALL IKEV2 + X-WING TESTS PASSED\n");
     return 0;
 }

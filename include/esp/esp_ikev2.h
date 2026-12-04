@@ -53,6 +53,10 @@ extern "C" {
 /** @brief Default RFC 3948 NAT keepalive interval (20 seconds in nanoseconds). */
 #define ESP_IKE_DEFAULT_NAT_KA_NS 20000000000ULL
 
+/** @brief RFC 7383 IKEv2 Fragmentation limits (zero-allocation static bounds). */
+#define ESP_IKE_MAX_FRAGS         8u
+#define ESP_IKE_MIN_FRAG_SIZE     128u
+
 /** @brief IKEv2 Exchange Types (RFC 7296 §3.1). */
 typedef enum {
     ESP_IKE_EXCH_SA_INIT         = 34u,
@@ -74,7 +78,8 @@ typedef enum {
     ESP_IKE_PAYLOAD_DELETE = 42u,
     ESP_IKE_PAYLOAD_TSI    = 44u,
     ESP_IKE_PAYLOAD_TSR    = 45u,
-    ESP_IKE_PAYLOAD_SK     = 46u
+    ESP_IKE_PAYLOAD_SK     = 46u,
+    ESP_IKE_PAYLOAD_SKF    = 53u  /**< RFC 7383 Encrypted Fragment payload. */
 } esp_ike_payload_t;
 
 /** @brief Standard RFC 7296 §3.10.1 Notify Message Types. */
@@ -88,7 +93,8 @@ typedef enum {
     ESP_IKE_NOTIFY_TS_UNACCEPTABLE              = 38u,
     ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP      = 16388u,
     ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP = 16389u,
-    ESP_IKE_NOTIFY_REKEY_SA                     = 16393u
+    ESP_IKE_NOTIFY_REKEY_SA                     = 16393u,
+    ESP_IKE_NOTIFY_FRAGMENTATION_SUPPORTED      = 16430u /**< RFC 7383 §2.4. */
 } esp_ike_notify_t;
 
 /** @brief Supported IANA AEAD Transform IDs for IKEv2 SK and Child ESP SAs. */
@@ -156,7 +162,8 @@ typedef enum {
     ESP_IKE_EVENT_DPD_SENT         = 5, /**< `esp_ike_poll()` emitted a DPD liveness probe. */
     ESP_IKE_EVENT_DPD_OK           = 6, /**< Peer answered our DPD probe; link confirmed live. */
     ESP_IKE_EVENT_PEER_DEAD        = 7, /**< Max retransmits exceeded; IKE & ESP contexts wiped. */
-    ESP_IKE_EVENT_NAT_KEEPALIVE    = 8  /**< 1-byte 0xFF RFC 3948 NAT keepalive sent or received. */
+    ESP_IKE_EVENT_NAT_KEEPALIVE    = 8, /**< 1-byte 0xFF RFC 3948 NAT keepalive sent or received. */
+    ESP_IKE_EVENT_FRAGMENT_RECV    = 9  /**< Authenticated RFC 7383 SKF stored; awaiting remaining fragments. */
 } esp_ike_event_t;
 
 /**
@@ -204,6 +211,7 @@ typedef struct {
     uint32_t          peer_ip;          /**< Peer IPv4 address (host order) for NAT_DETECTION hash. */
     uint16_t          peer_port;        /**< Peer UDP port (host order, e.g. 4500) for NAT_DETECTION. */
     uint64_t          nat_keepalive_interval_ns; /**< NAT keepalive interval (0 = 20s when enable_natt=1). */
+    uint16_t          max_frag_size;    /**< RFC 7383 max UDP payload bytes (0 = disabled; >= 128 enables). */
     esp_ike_rng_fn    rng;              /**< CSPRNG callback. */
     void             *rng_ctx;          /**< Opaque context passed to `rng`. */
 } esp_ike_config_t;
@@ -314,8 +322,31 @@ typedef struct {
     uint8_t            sk_pi[32];       /**< Initiator AUTH payload PRF key. */
     uint8_t            sk_pr[32];       /**< Responder AUTH payload PRF key. */
 
-    /* Monotonic 64-bit IV counter for IKE SK payloads */
+    /* Monotonic 64-bit IV counter for IKE SK / SKF payloads */
     uint64_t           sk_tx_iv;
+
+    /* RFC 7383 IKEv2 Message Fragmentation state (zero dynamic allocation) */
+    uint16_t           max_frag_size;
+    uint8_t            frag_negotiated;
+    uint8_t            tx_frag_exch;
+    uint8_t            tx_frag_flags;
+    uint8_t            tx_frag_first_pl;
+    uint8_t            tx_frag_next;       /**< Next 1-based fragment to emit (0 = none pending). */
+    uint8_t            tx_frag_total;
+    uint32_t           tx_frag_msg_id;
+    size_t             tx_frag_plain_len;
+    uint8_t            tx_frag_plain[ESP_IKE_MAX_MSG_SIZE];
+
+    uint32_t           rx_frag_msg_id;
+    uint8_t            rx_frag_exch;
+    uint8_t            rx_frag_first_pl;
+    uint8_t            rx_frag_total;
+    uint8_t            rx_frag_mask;       /**< Bitmask of authenticated fragments received (1..8). */
+    uint8_t            rx_reassembled_ready;
+    uint16_t           rx_frag_used;
+    uint16_t           rx_frag_off[ESP_IKE_MAX_FRAGS];
+    uint16_t           rx_frag_len[ESP_IKE_MAX_FRAGS];
+    uint8_t            rx_frag_buf[ESP_IKE_MAX_MSG_SIZE];
 
     /* Counters for observability */
     uint32_t           rekey_count;
@@ -358,6 +389,16 @@ esp_ike_err_t esp_ike_recv(esp_ike_ctx_t *ike,
                            uint64_t now_ns,
                            uint8_t *out_buf, size_t out_cap, size_t *out_len,
                            esp_ike_event_t *out_event);
+
+/**
+ * @brief Emit the next pending RFC 7383 Encrypted Fragment (SKF) packet, if any.
+ *
+ * When fragmentation is negotiated and an outbound encrypted message exceeds `max_frag_size`,
+ * `esp_ike_recv()`, `esp_ike_rekey_child_sa()`, or `esp_ike_close()` emits fragment 1 and
+ * callers drain fragments 2..N in a loop until `*out_len == 0`.
+ */
+esp_ike_err_t esp_ike_next_fragment(esp_ike_ctx_t *ike,
+                                    uint8_t *out_buf, size_t out_cap, size_t *out_len);
 
 /**
  * @brief Advance Sans-IO retransmission backoff and DPD liveness timers.

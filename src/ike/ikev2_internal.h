@@ -159,10 +159,15 @@ void   ikev2_emit_encrypted_notify(esp_ike_ctx_t *ike, uint8_t exch, uint32_t ms
                                    uint16_t notify_type,
                                    const uint8_t *data, size_t data_len,
                                    uint8_t *out_buf, size_t out_cap, size_t *out_len);
-esp_ike_err_t ikev2_open_sk_message(const esp_ike_ctx_t *ike,
+esp_ike_err_t ikev2_open_sk_message(esp_ike_ctx_t *ike,
                                     const uint8_t *in_buf, size_t in_len,
                                     uint8_t *out_first_pl,
                                     uint8_t *plain_out, size_t plain_cap, size_t *plain_len);
+void          ikev2_reset_rx_frag(esp_ike_ctx_t *ike);
+esp_ike_err_t ikev2_open_skf_fragment(esp_ike_ctx_t *ike,
+                                      const uint8_t *in_buf, size_t in_len,
+                                      uint8_t exch, uint32_t msg_id,
+                                      int *out_complete);
 void   ikev2_parse_notify_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t body_len);
 
 #endif /* ESP_IKEV2_INTERNAL_H */

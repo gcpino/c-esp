@@ -21,7 +21,9 @@ with `-std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla`.
 - **`libcesp_ike.a` (IKEv2 control plane):** Sans-IO RFC 7296 state machine
   (`IKE_SA_INIT`, `IKE_AUTH` with PSK / `PRF_HMAC_SHA2_256`, `CREATE_CHILD_SA`
   PFS rekey with `N(REKEY_SA)`, `INFORMATIONAL` delete, DPD, retransmissions,
-  TS narrowing into `esp_spd_t`, and **RFC 3948 NAT-T** on UDP/4500). Uses
+  TS narrowing into `esp_spd_t`, **RFC 3948 NAT-T** on UDP/4500, and
+  **RFC 7383 IKEv2 Message Fragmentation** (`SKF` payload 53, out-of-order
+  zero-alloc reassembly for PQ payloads over constrained MTUs). Uses
   `third_party/c-xwing` for crypto-agile key exchange: **X-Wing**, standalone
   **ML-KEM-768**, or **RFC 8031 X25519**.
 

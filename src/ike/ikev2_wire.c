@@ -412,16 +412,26 @@ void ikev2_clear_tx_pending(esp_ike_ctx_t *ike, uint64_t now_ns) {
     ike->last_rx_ns         = now_ns;
 }
 
-esp_ike_err_t ikev2_build_sk_message(esp_ike_ctx_t *ike, uint8_t exch, uint8_t flags,
-                                      uint32_t msg_id, uint8_t first_inner_pl,
-                                      const uint8_t *inner_buf, size_t inner_len,
-                                      uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+static size_t skf_max_chunk(const esp_ike_ctx_t *ike) {
+    size_t natt_oh = ike->enable_natt ? ESP_IKE_NATT_MARKER_SIZE : 0u;
+    size_t skf_oh  = ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 4u + IKE_SK_IV_SIZE + 1u + IKE_SK_ICV_SIZE;
+    if ((size_t)ike->max_frag_size <= natt_oh + skf_oh) {
+        return 0u;
+    }
+    return (size_t)ike->max_frag_size - natt_oh - skf_oh;
+}
+
+static esp_ike_err_t build_skf_fragment(esp_ike_ctx_t *ike, uint8_t exch, uint8_t flags,
+                                        uint32_t msg_id, uint8_t frag_next_pl,
+                                        uint16_t frag_num, uint16_t total_frags,
+                                        const uint8_t *chunk, size_t chunk_len,
+                                        uint8_t *out_buf, size_t out_cap, size_t *out_len) {
     const esp_crypto_vtable_t *aead = ikev2_aead_vtable(ike->aead);
     const uint8_t *key  = (ike->role == ESP_IKE_ROLE_INITIATOR) ? ike->sk_ei : ike->sk_er;
     const uint8_t *salt = (ike->role == ESP_IKE_ROLE_INITIATOR) ? ike->sk_ei_salt : ike->sk_er_salt;
-    size_t ct_len = inner_len + 1u;
-    size_t sk_len = IKE_PL_HDR_SIZE + IKE_SK_IV_SIZE + ct_len + IKE_SK_ICV_SIZE;
-    size_t total  = ESP_IKE_HDR_SIZE + sk_len;
+    size_t ct_len  = chunk_len + 1u;
+    size_t skf_len = IKE_PL_HDR_SIZE + 4u + IKE_SK_IV_SIZE + ct_len + IKE_SK_ICV_SIZE;
+    size_t total   = ESP_IKE_HDR_SIZE + skf_len;
     uint8_t nonce[12];
     uint8_t iv[IKE_SK_IV_SIZE];
     uint8_t *ct_ptr;
@@ -430,6 +440,96 @@ esp_ike_err_t ikev2_build_sk_message(esp_ike_ctx_t *ike, uint8_t exch, uint8_t f
     if (aead == NULL) {
         return ESP_IKE_ERR_UNSUPPORTED;
     }
+    if (out_cap < total || skf_len > 0xFFFFu) {
+        return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+    }
+
+    ike->sk_tx_iv += 1u;
+    ikev2_store_be64(iv, ike->sk_tx_iv);
+    memcpy(nonce,      salt, 4u);
+    memcpy(nonce + 4u, iv,   IKE_SK_IV_SIZE);
+
+    ikev2_write_ike_hdr(out_buf, ike->spi_i, ike->spi_r,
+                        (uint8_t)ESP_IKE_PAYLOAD_SKF, exch, flags, msg_id, (uint32_t)total);
+    ikev2_write_pl_hdr(out_buf + ESP_IKE_HDR_SIZE, frag_next_pl, (uint16_t)skf_len);
+    ikev2_store_be16(out_buf + ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE,      frag_num);
+    ikev2_store_be16(out_buf + ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 2u, total_frags);
+
+    memcpy(out_buf + ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 4u, iv, IKE_SK_IV_SIZE);
+    ct_ptr  = out_buf + ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 4u + IKE_SK_IV_SIZE;
+    tag_ptr = ct_ptr + ct_len;
+
+    if (chunk_len > 0u && chunk != NULL) {
+        memcpy(ct_ptr, chunk, chunk_len);
+    }
+    ct_ptr[chunk_len] = 0u;
+
+    /* RFC 7383 §2.5.2: AAD covers 28B IKE header + 4B SKF generic header + 4B frag_num/total = 36B */
+    if (aead->aead_encrypt(key, nonce, out_buf, ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 4u,
+                           ct_ptr, ct_len, tag_ptr) != ESP_OK) {
+        esp_secure_zero(nonce, sizeof(nonce));
+        return ESP_IKE_ERR_CRYPTO;
+    }
+
+    esp_secure_zero(nonce, sizeof(nonce));
+    *out_len = total;
+    return ESP_IKE_OK;
+}
+
+esp_ike_err_t ikev2_build_sk_message(esp_ike_ctx_t *ike, uint8_t exch, uint8_t flags,
+                                      uint32_t msg_id, uint8_t first_inner_pl,
+                                      const uint8_t *inner_buf, size_t inner_len,
+                                      uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    const esp_crypto_vtable_t *aead = ikev2_aead_vtable(ike->aead);
+    const uint8_t *key  = (ike->role == ESP_IKE_ROLE_INITIATOR) ? ike->sk_ei : ike->sk_er;
+    const uint8_t *salt = (ike->role == ESP_IKE_ROLE_INITIATOR) ? ike->sk_ei_salt : ike->sk_er_salt;
+    size_t ct_len  = inner_len + 1u;
+    size_t sk_len  = IKE_PL_HDR_SIZE + IKE_SK_IV_SIZE + ct_len + IKE_SK_ICV_SIZE;
+    size_t total   = ESP_IKE_HDR_SIZE + sk_len;
+    size_t natt_oh = ike->enable_natt ? ESP_IKE_NATT_MARKER_SIZE : 0u;
+    uint8_t nonce[12];
+    uint8_t iv[IKE_SK_IV_SIZE];
+    uint8_t *ct_ptr;
+    uint8_t *tag_ptr;
+
+    ike->tx_frag_next  = 0u;
+    ike->tx_frag_total = 0u;
+
+    if (aead == NULL) {
+        return ESP_IKE_ERR_UNSUPPORTED;
+    }
+
+    /* RFC 7383: fragment outbound SK message if negotiated and wire size exceeds max_frag_size */
+    if (ike->frag_negotiated && ike->max_frag_size >= ESP_IKE_MIN_FRAG_SIZE &&
+        (total + natt_oh) > (size_t)ike->max_frag_size && inner_len > 0u) {
+        size_t max_chunk = skf_max_chunk(ike);
+        size_t num_frags;
+        size_t first_len;
+
+        if (max_chunk == 0u || inner_len > sizeof(ike->tx_frag_plain)) {
+            return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+        }
+        num_frags = (inner_len + max_chunk - 1u) / max_chunk;
+        if (num_frags > ESP_IKE_MAX_FRAGS) {
+            return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+        }
+
+        memcpy(ike->tx_frag_plain, inner_buf, inner_len);
+        ike->tx_frag_plain_len = inner_len;
+        ike->tx_frag_exch      = exch;
+        ike->tx_frag_flags     = flags;
+        ike->tx_frag_first_pl  = first_inner_pl;
+        ike->tx_frag_msg_id    = msg_id;
+        ike->tx_frag_total     = (uint8_t)num_frags;
+        ike->tx_frag_next      = (num_frags > 1u) ? 2u : 0u;
+
+        first_len = (inner_len < max_chunk) ? inner_len : max_chunk;
+        return build_skf_fragment(ike, exch, flags, msg_id, first_inner_pl,
+                                  1u, (uint16_t)num_frags,
+                                  ike->tx_frag_plain, first_len,
+                                  out_buf, out_cap, out_len);
+    }
+
     if (out_cap < total || sk_len > 0xFFFFu) {
         return ESP_IKE_ERR_BUFFER_TOO_SMALL;
     }
@@ -463,6 +563,60 @@ esp_ike_err_t ikev2_build_sk_message(esp_ike_ctx_t *ike, uint8_t exch, uint8_t f
     return ESP_IKE_OK;
 }
 
+esp_ike_err_t esp_ike_next_fragment(esp_ike_ctx_t *ike,
+                                    uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    size_t max_chunk, off, chunk_len;
+    uint16_t frag_num;
+    esp_ike_err_t err;
+
+    if (ike == NULL || out_buf == NULL || out_len == NULL) {
+        return ESP_IKE_ERR_INVALID_ARG;
+    }
+    *out_len = 0u;
+
+    if (ike->tx_frag_next == 0u || ike->tx_frag_next > ike->tx_frag_total) {
+        return ESP_IKE_OK;
+    }
+
+    max_chunk = skf_max_chunk(ike);
+    if (max_chunk == 0u) {
+        return ESP_IKE_ERR_INVALID_STATE;
+    }
+
+    frag_num  = (uint16_t)ike->tx_frag_next;
+    off       = (size_t)(frag_num - 1u) * max_chunk;
+    chunk_len = ike->tx_frag_plain_len - off;
+    if (chunk_len > max_chunk) {
+        chunk_len = max_chunk;
+    }
+
+    /* RFC 7383 §2.5.2: Next Payload MUST be 0 (NONE) for fragments 2..N */
+    err = build_skf_fragment(ike, ike->tx_frag_exch, ike->tx_frag_flags,
+                             ike->tx_frag_msg_id, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                             frag_num, (uint16_t)ike->tx_frag_total,
+                             ike->tx_frag_plain + off, chunk_len,
+                             out_buf, out_cap, out_len);
+    if (err != ESP_IKE_OK) {
+        return err;
+    }
+
+    err = ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+    if (err != ESP_IKE_OK) {
+        *out_len = 0u;
+        return err;
+    }
+
+    if (ike->tx_frag_next >= ike->tx_frag_total) {
+        ike->tx_frag_next  = 0u;
+        ike->tx_frag_total = 0u;
+        ike->tx_frag_plain_len = 0u;
+        esp_secure_zero(ike->tx_frag_plain, sizeof(ike->tx_frag_plain));
+    } else {
+        ike->tx_frag_next += 1u;
+    }
+    return ESP_IKE_OK;
+}
+
 void ikev2_emit_encrypted_notify(esp_ike_ctx_t *ike, uint8_t exch, uint32_t msg_id,
                                   uint16_t notify_type,
                                   const uint8_t *data, size_t data_len,
@@ -482,7 +636,128 @@ void ikev2_emit_encrypted_notify(esp_ike_ctx_t *ike, uint8_t exch, uint32_t msg_
     esp_secure_zero(inner, sizeof(inner));
 }
 
-esp_ike_err_t ikev2_open_sk_message(const esp_ike_ctx_t *ike,
+void ikev2_reset_rx_frag(esp_ike_ctx_t *ike) {
+    ike->rx_frag_msg_id       = 0u;
+    ike->rx_frag_exch         = 0u;
+    ike->rx_frag_first_pl     = 0u;
+    ike->rx_frag_total        = 0u;
+    ike->rx_frag_mask         = 0u;
+    ike->rx_reassembled_ready = 0u;
+    ike->rx_frag_used         = 0u;
+    esp_secure_zero(ike->rx_frag_buf, sizeof(ike->rx_frag_buf));
+}
+
+esp_ike_err_t ikev2_open_skf_fragment(esp_ike_ctx_t *ike,
+                                      const uint8_t *in_buf, size_t in_len,
+                                      uint8_t exch, uint32_t msg_id,
+                                      int *out_complete) {
+    const esp_crypto_vtable_t *aead = ikev2_aead_vtable(ike->aead);
+    const uint8_t *key  = (ike->role == ESP_IKE_ROLE_INITIATOR) ? ike->sk_er : ike->sk_ei;
+    const uint8_t *salt = (ike->role == ESP_IKE_ROLE_INITIATOR) ? ike->sk_er_salt : ike->sk_ei_salt;
+    uint8_t skf_next_pl;
+    uint16_t skf_len, frag_num, total_frags;
+    size_t ct_len, slice_len;
+    uint8_t nonce[12];
+    uint8_t slice[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t pad_len, bit, complete_mask;
+
+    *out_complete = 0;
+
+    if (aead == NULL) {
+        return ESP_IKE_ERR_UNSUPPORTED;
+    }
+    if (in_len < ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 4u + IKE_SK_IV_SIZE + 1u + IKE_SK_ICV_SIZE) {
+        return ESP_IKE_ERR_MALFORMED;
+    }
+    if (in_buf[16] != (uint8_t)ESP_IKE_PAYLOAD_SKF) {
+        return ESP_IKE_ERR_MALFORMED;
+    }
+
+    skf_next_pl = in_buf[ESP_IKE_HDR_SIZE];
+    skf_len     = ikev2_load_be16(in_buf + ESP_IKE_HDR_SIZE + 2u);
+    if ((size_t)skf_len != in_len - ESP_IKE_HDR_SIZE ||
+        skf_len < IKE_PL_HDR_SIZE + 4u + IKE_SK_IV_SIZE + 1u + IKE_SK_ICV_SIZE) {
+        return ESP_IKE_ERR_MALFORMED;
+    }
+
+    frag_num    = ikev2_load_be16(in_buf + ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE);
+    total_frags = ikev2_load_be16(in_buf + ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 2u);
+    if (frag_num == 0u || total_frags == 0u ||
+        total_frags > ESP_IKE_MAX_FRAGS || frag_num > total_frags) {
+        return ESP_IKE_ERR_MALFORMED;
+    }
+    if (frag_num > 1u && skf_next_pl != (uint8_t)ESP_IKE_PAYLOAD_NONE) {
+        return ESP_IKE_ERR_MALFORMED;
+    }
+
+    ct_len = (size_t)skf_len - IKE_PL_HDR_SIZE - 4u - IKE_SK_IV_SIZE - IKE_SK_ICV_SIZE;
+    if (ct_len > sizeof(slice)) {
+        return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+    }
+
+    /* RFC 7383 §2.6: authenticate and decrypt fragment BEFORE mutating reassembly state */
+    memcpy(nonce,      salt, 4u);
+    memcpy(nonce + 4u, in_buf + ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 4u, IKE_SK_IV_SIZE);
+    memcpy(slice,      in_buf + ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 4u + IKE_SK_IV_SIZE, ct_len);
+
+    if (aead->aead_decrypt(key, nonce, in_buf, ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + 4u,
+                           slice, ct_len,
+                           in_buf + in_len - IKE_SK_ICV_SIZE) != ESP_OK) {
+        esp_secure_zero(nonce, sizeof(nonce));
+        esp_secure_zero(slice, ct_len);
+        return ESP_IKE_ERR_AUTH_FAILED;
+    }
+    esp_secure_zero(nonce, sizeof(nonce));
+
+    pad_len = slice[ct_len - 1u];
+    if ((size_t)pad_len + 1u > ct_len) {
+        esp_secure_zero(slice, ct_len);
+        return ESP_IKE_ERR_MALFORMED;
+    }
+    slice_len = ct_len - 1u - (size_t)pad_len;
+
+    if (ike->rx_frag_mask == 0u || ike->rx_frag_msg_id != msg_id ||
+        ike->rx_frag_exch != exch || ike->rx_frag_total != (uint8_t)total_frags) {
+        ikev2_reset_rx_frag(ike);
+        ike->rx_frag_msg_id = msg_id;
+        ike->rx_frag_exch   = exch;
+        ike->rx_frag_total  = (uint8_t)total_frags;
+    }
+
+    bit = (uint8_t)(1u << (frag_num - 1u));
+    if ((ike->rx_frag_mask & bit) != 0u) {
+        /* Duplicate authenticated fragment: drop without error */
+        esp_secure_zero(slice, ct_len);
+        return ESP_IKE_OK;
+    }
+
+    if ((size_t)ike->rx_frag_used + slice_len > sizeof(ike->rx_frag_buf)) {
+        esp_secure_zero(slice, ct_len);
+        ikev2_reset_rx_frag(ike);
+        return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+    }
+
+    if (slice_len > 0u) {
+        memcpy(ike->rx_frag_buf + ike->rx_frag_used, slice, slice_len);
+    }
+    ike->rx_frag_off[frag_num - 1u] = ike->rx_frag_used;
+    ike->rx_frag_len[frag_num - 1u] = (uint16_t)slice_len;
+    ike->rx_frag_used               = (uint16_t)(ike->rx_frag_used + (uint16_t)slice_len);
+    ike->rx_frag_mask              |= bit;
+    if (frag_num == 1u) {
+        ike->rx_frag_first_pl = skf_next_pl;
+    }
+    esp_secure_zero(slice, ct_len);
+
+    complete_mask = (uint8_t)((1u << total_frags) - 1u);
+    if (ike->rx_frag_mask == complete_mask) {
+        ike->rx_reassembled_ready = 1u;
+        *out_complete = 1;
+    }
+    return ESP_IKE_OK;
+}
+
+esp_ike_err_t ikev2_open_sk_message(esp_ike_ctx_t *ike,
                                      const uint8_t *in_buf, size_t in_len,
                                      uint8_t *out_first_pl,
                                      uint8_t *plain_out, size_t plain_cap, size_t *plain_len) {
@@ -493,6 +768,26 @@ esp_ike_err_t ikev2_open_sk_message(const esp_ike_ctx_t *ike,
     size_t ct_len;
     uint8_t nonce[12];
     uint8_t pad_len;
+
+    /* Consume pre-authenticated RFC 7383 reassembled plaintext when available */
+    if (ike->rx_reassembled_ready) {
+        size_t pos = 0u;
+        for (uint8_t i = 0u; i < ike->rx_frag_total; i++) {
+            size_t flen = (size_t)ike->rx_frag_len[i];
+            if (pos + flen > plain_cap) {
+                ikev2_reset_rx_frag(ike);
+                return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+            }
+            if (flen > 0u) {
+                memcpy(plain_out + pos, ike->rx_frag_buf + ike->rx_frag_off[i], flen);
+                pos += flen;
+            }
+        }
+        *out_first_pl = ike->rx_frag_first_pl;
+        *plain_len    = pos;
+        ikev2_reset_rx_frag(ike);
+        return ESP_IKE_OK;
+    }
 
     if (aead == NULL) {
         return ESP_IKE_ERR_UNSUPPORTED;
@@ -575,6 +870,10 @@ void ikev2_parse_notify_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t bod
         if (!esp_ct_memeq(body + data_off, expected, 20u)) {
             ike->nat_detected_local = 1u;
         }
+    } else if (ntype == (uint16_t)ESP_IKE_NOTIFY_FRAGMENTATION_SUPPORTED &&
+               proto == 0u && spi_size == 0u &&
+               ike->max_frag_size >= ESP_IKE_MIN_FRAG_SIZE) {
+        ike->frag_negotiated = 1u;
     }
 }
 

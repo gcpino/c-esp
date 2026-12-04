@@ -47,6 +47,7 @@ static void make_cfg(esp_ike_config_t *cfg, esp_ike_role_t role,
     cfg->local_port  = enable_natt ? 4500u : 500u;
     cfg->peer_ip     = 0x0A000002u;
     cfg->peer_port   = enable_natt ? 4500u : 500u;
+    cfg->max_frag_size = 576u;
     cfg->retransmit_base_ns = 1000000000ULL;
     cfg->dpd_interval_ns    = 5000000000ULL;
     cfg->rng         = fuzz_rng;
