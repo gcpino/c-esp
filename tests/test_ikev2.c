@@ -1063,6 +1063,120 @@ static void test_mobike_address_roaming(void) {
     printf("[PASS] RFC 4555 MOBIKE (MOBIKE_SUPPORTED + UPDATE_SA_ADDRESSES roaming + retransmit)\n");
 }
 
+static void test_rfc9370_ike_intermediate_mlkem768(void) {
+    static const uint8_t psk[]  = "rfc9370-addke1-mlkem768-psk";
+    static const uint8_t id_a[] = "init.rfc9370.example";
+    static const uint8_t id_b[] = "resp.rfc9370.example";
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    esp_ike_config_t cfg_a, cfg_b;
+    det_rng_t rng_a = {0x9370111122223333ULL};
+    det_rng_t rng_b = {0x9370444455556666ULL};
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t frags[ESP_IKE_MAX_FRAGS][ESP_IKE_MAX_MSG_SIZE];
+    size_t flens[ESP_IKE_MAX_FRAGS];
+    size_t l1 = 0u, l2 = 0u, nfrags = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    uint64_t now_ns = 12000000000ULL;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a init");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b init");
+
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role          = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead          = ESP_IKE_AEAD_AES256_GCM;
+    cfg_a.kem           = ESP_IKE_KEM_X25519;
+    cfg_a.addke1        = ESP_IKE_KEM_MLKEM768_IANA;
+    cfg_a.psk           = psk;
+    cfg_a.psk_len       = sizeof(psk) - 1u;
+    cfg_a.local_id      = id_a;
+    cfg_a.local_id_len  = sizeof(id_a) - 1u;
+    cfg_a.peer_id       = id_b;
+    cfg_a.peer_id_len   = sizeof(id_b) - 1u;
+    cfg_a.enable_natt   = 1u;
+    cfg_a.max_frag_size = 576u;
+    cfg_a.local_ip      = 0x0A000001u;
+    cfg_a.local_port    = 4500u;
+    cfg_a.peer_ip       = 0x0A000002u;
+    cfg_a.peer_port     = 4500u;
+    cfg_a.rng           = det_rng;
+    cfg_a.rng_ctx       = &rng_a;
+
+    cfg_b               = cfg_a;
+    cfg_b.role          = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id      = id_b;
+    cfg_b.local_id_len  = sizeof(id_b) - 1u;
+    cfg_b.peer_id       = id_a;
+    cfg_b.peer_id_len   = sizeof(id_a) - 1u;
+    cfg_b.local_ip      = 0x0A000002u;
+    cfg_b.peer_ip       = 0x0A000001u;
+    cfg_b.rng_ctx       = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "rfc9370 init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "rfc9370 init b");
+
+    /* 1. IKE_SA_INIT with X25519 + ADDKE1(ML-KEM-768=36) + N(INTERMEDIATE_EXCHANGE_SUPPORTED) */
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "rfc9370 sa_init");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+          ike_b.intermediate_negotiated == 1u, "rfc9370 r negotiated intermediate");
+
+    /* 2. Initiator processes IKE_SA_INIT resp -> emits fragmented IKE_INTERMEDIATE (ML-KEM-768 pk=1184B) */
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, frags[0], sizeof(frags[0]), &flens[0], &ev) == ESP_IKE_OK &&
+          ike_a.state == ESP_IKE_STATE_INTERMEDIATE_SENT && flens[0] <= 576u,
+          "rfc9370 i sent fragmented IKE_INTERMEDIATE");
+    nfrags = 1u;
+    for (;;) {
+        size_t fl = 0u;
+        CHECK(esp_ike_next_fragment(&ike_a, frags[nfrags], sizeof(frags[nfrags]), &fl) == ESP_IKE_OK, "int next");
+        if (fl == 0u) break;
+        CHECK(fl <= 576u, "int frag <= 576B");
+        flens[nfrags++] = fl;
+    }
+    CHECK(nfrags == 3u, "ML-KEM-768 IKE_INTERMEDIATE splits into 3 SKF fragments at 576B");
+
+    /* 3. Responder reassembles IKE_INTERMEDIATE -> emits fragmented KEr(ML-KEM-768 ct=1088B) + updates keys */
+    CHECK(esp_ike_recv(&ike_b, frags[2], flens[2], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_FRAGMENT_RECV, "r rx int frag 3");
+    CHECK(esp_ike_recv(&ike_b, frags[0], flens[0], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_FRAGMENT_RECV, "r rx int frag 1");
+    CHECK(esp_ike_recv(&ike_b, frags[1], flens[1], now_ns, frags[0], sizeof(frags[0]), &flens[0], &ev) == ESP_IKE_OK &&
+          ike_b.state == ESP_IKE_STATE_INTERMEDIATE_DONE && flens[0] <= 576u,
+          "r completed IKE_INTERMEDIATE + updated keys");
+    nfrags = 1u;
+    for (;;) {
+        size_t fl = 0u;
+        CHECK(esp_ike_next_fragment(&ike_b, frags[nfrags], sizeof(frags[nfrags]), &fl) == ESP_IKE_OK, "r int next");
+        if (fl == 0u) break;
+        flens[nfrags++] = fl;
+    }
+    CHECK(nfrags == 3u, "ML-KEM-768 IKE_INTERMEDIATE resp splits into 3 SKF fragments");
+
+    /* 4. Initiator reassembles IKE_INTERMEDIATE resp -> updates keys -> emits IKE_AUTH (msg_id=2) with IntAuth */
+    CHECK(esp_ike_recv(&ike_a, frags[1], flens[1], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_FRAGMENT_RECV, "i rx int resp frag 2");
+    CHECK(esp_ike_recv(&ike_a, frags[2], flens[2], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_FRAGMENT_RECV, "i rx int resp frag 3");
+    CHECK(esp_ike_recv(&ike_a, frags[0], flens[0], now_ns, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK &&
+          ike_a.state == ESP_IKE_STATE_AUTH_SENT && l1 > 0u,
+          "i completed IKE_INTERMEDIATE and emitted IKE_AUTH (msg_id=2)");
+
+    /* 5. Complete IKE_AUTH (msg_id=2) under hybrid X25519 + ML-KEM-768 keys + IntAuth verification */
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_SA_ESTABLISHED, "r established after RFC 9370 IntAuth");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_SA_ESTABLISHED, "i established after RFC 9370 IntAuth");
+
+    /* 6. Verify bidirectional ESP traffic (AES-256-GCM HW + X25519/ML-KEM-768 hybrid keys) */
+    assert_esp_roundtrip(&esp_a, &esp_b, "rfc9370-hybrid-pq-a2b", now_ns, NULL);
+    assert_esp_roundtrip(&esp_b, &esp_a, "rfc9370-hybrid-pq-b2a", now_ns, NULL);
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] RFC 9370 IKE_INTERMEDIATE + ADDKE1 (X25519 + ML-KEM-768 IANA=36 + IntAuth + RFC 7383)\n");
+}
+
 int main(void) {
     run_handshake_suite(ESP_IKE_AEAD_CHACHA20_POLY1305, ESP_IKE_KEM_XWING,
                         "X-Wing + ChaCha20-Poly1305");
@@ -1080,6 +1194,7 @@ int main(void) {
     test_natt_udp4500_keepalive_and_detection();
     test_rfc7383_fragmentation();
     test_mobike_address_roaming();
+    test_rfc9370_ike_intermediate_mlkem768();
     printf("ALL IKEV2 + X-WING TESTS PASSED\n");
     return 0;
 }

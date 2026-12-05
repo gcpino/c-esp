@@ -55,13 +55,17 @@ static size_t write_transform(uint8_t *buf, uint8_t more, uint8_t t_type,
 }
 
 size_t ikev2_build_sa_ike_body(uint8_t *buf, uint8_t proposal_num,
-                                esp_ike_aead_t aead, esp_ike_kem_t kem) {
+                                esp_ike_aead_t aead, esp_ike_kem_t kem, esp_ike_kem_t addke1) {
     size_t off = 8u;
     int need_kl = (aead == ESP_IKE_AEAD_AES256_GCM);
+    int has_addke = (addke1 != ESP_IKE_KEM_NONE);
 
     off += write_transform(buf + off, 3u, IKE_TRANS_ENCR, (uint16_t)aead, need_kl);
     off += write_transform(buf + off, 3u, IKE_TRANS_PRF,  IKE_PRF_HMAC_SHA2_256, 0);
-    off += write_transform(buf + off, 0u, IKE_TRANS_KE,   (uint16_t)kem, 0);
+    off += write_transform(buf + off, has_addke ? 3u : 0u, IKE_TRANS_KE, (uint16_t)kem, 0);
+    if (has_addke) {
+        off += write_transform(buf + off, 0u, IKE_TRANS_ADDKE1, (uint16_t)addke1, 0);
+    }
 
     buf[0] = 0u;
     buf[1] = 0u;
@@ -69,7 +73,7 @@ size_t ikev2_build_sa_ike_body(uint8_t *buf, uint8_t proposal_num,
     buf[4] = proposal_num;
     buf[5] = IKE_PROTO_IKE;
     buf[6] = 0u;
-    buf[7] = 3u;
+    buf[7] = has_addke ? 4u : 3u;
     return off;
 }
 
@@ -104,6 +108,7 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
                                    esp_ike_aead_t expected_aead,
                                    int require_prf,
                                    int require_ke, esp_ike_kem_t expected_kem,
+                                   esp_ike_kem_t expected_addke1,
                                    uint8_t *out_prop_num, uint32_t *out_spi) {
     size_t off = 0u;
 
@@ -113,6 +118,7 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
         size_t t_off, t_end;
         uint8_t t_idx;
         int ok_encr = 0, ok_prf = !require_prf, ok_ke = !require_ke;
+        int ok_addke1 = (expected_addke1 == ESP_IKE_KEM_NONE);
         uint32_t spi = 0u;
 
         if (off + 8u > body_len) {
@@ -162,12 +168,16 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
                 ok_prf = 1;
             } else if (t_type == IKE_TRANS_KE && t_id == (uint16_t)expected_kem) {
                 ok_ke = 1;
+            } else if (t_type == IKE_TRANS_ADDKE1 &&
+                       expected_addke1 != ESP_IKE_KEM_NONE &&
+                       t_id == (uint16_t)expected_addke1) {
+                ok_addke1 = 1;
             }
 
             t_off += (size_t)t_len;
         }
 
-        if (proto == expected_proto && ok_encr && ok_prf && ok_ke) {
+        if (proto == expected_proto && ok_encr && ok_prf && ok_ke && ok_addke1) {
             if (expected_proto == IKE_PROTO_ESP && spi_size != 4u) {
                 return ESP_IKE_ERR_MALFORMED;
             }
@@ -622,6 +632,11 @@ esp_ike_err_t esp_ike_next_fragment(esp_ike_ctx_t *ike,
 
     if (ike->tx_frag_next >= ike->tx_frag_total) {
         ike->tx_frag_next = 0u;
+        if (ike->pending_int_key_update) {
+            ikev2_update_ike_keys_intermediate(ike, ike->pending_int_ss);
+            esp_secure_zero(ike->pending_int_ss, sizeof(ike->pending_int_ss));
+            ike->pending_int_key_update = 0u;
+        }
         /* Keep tx_frag_plain while an in-flight request or cached response may need retransmission. */
         if (!ike->tx_req_fragmented && !ike->last_resp_fragmented) {
             ike->tx_frag_total     = 0u;
@@ -929,6 +944,10 @@ void ikev2_parse_notify_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t bod
                proto == 0u && spi_size == 0u &&
                ike->enable_mobike) {
         ike->mobike_negotiated = 1u;
+    } else if (ntype == (uint16_t)ESP_IKE_NOTIFY_INTERMEDIATE_EXCH_SUPPORTED &&
+               proto == 0u && spi_size == 0u &&
+               ike->addke1 != ESP_IKE_KEM_NONE) {
+        ike->intermediate_negotiated = 1u;
     }
 }
 

@@ -28,6 +28,7 @@
 #define IKE_TRANS_PRF         2u
 #define IKE_TRANS_KE          4u
 #define IKE_TRANS_ESN         5u
+#define IKE_TRANS_ADDKE1      6u
 
 #define IKE_PRF_HMAC_SHA2_256 5u
 #define IKE_ATTR_KEY_LENGTH   0x800Eu
@@ -102,6 +103,11 @@ int    ikev2_kem_decaps(esp_ike_kem_t kem, uint8_t ss[32],
                         const uint8_t *ct, const uint8_t *sk);
 
 void ikev2_derive_ike_keys(esp_ike_ctx_t *ike, const uint8_t shared_secret[32]);
+void ikev2_update_ike_keys_intermediate(esp_ike_ctx_t *ike, const uint8_t shared_secret[32]);
+void ikev2_compute_int_auth(const uint8_t sk_p[32],
+                            uint64_t spi_i, uint64_t spi_r, uint8_t flags,
+                            const uint8_t *inner_plain, size_t inner_len,
+                            uint8_t out_int_auth[32]);
 esp_ike_err_t ikev2_install_child_sas(esp_ike_ctx_t *ike,
                                       const uint8_t *pfs_ss, size_t pfs_ss_len,
                                       const uint8_t ni[ESP_IKE_NONCE_SIZE],
@@ -113,6 +119,7 @@ void ikev2_compute_psk_auth(const esp_ike_hmac_ctx_t *init_hmac,
                             const uint8_t peer_nonce[ESP_IKE_NONCE_SIZE],
                             const uint8_t sk_p[32],
                             const uint8_t *id_body, size_t id_body_len,
+                            const uint8_t *int_auth, size_t int_auth_len,
                             uint8_t auth_out[32]);
 
 /* --------------------------------------------------------------------------
@@ -122,7 +129,7 @@ void ikev2_compute_psk_auth(const esp_ike_hmac_ctx_t *init_hmac,
 esp_ike_err_t ikev2_natt_prepend_marker(const esp_ike_ctx_t *ike,
                                         uint8_t *buf, size_t cap, size_t *len);
 size_t ikev2_build_sa_ike_body(uint8_t *buf, uint8_t proposal_num,
-                               esp_ike_aead_t aead, esp_ike_kem_t kem);
+                               esp_ike_aead_t aead, esp_ike_kem_t kem, esp_ike_kem_t addke1);
 size_t ikev2_build_sa_esp_body(uint8_t *buf, uint8_t proposal_num, uint32_t spi,
                                esp_ike_aead_t aead, uint8_t enable_esn,
                                int include_ke, esp_ike_kem_t kem);
@@ -131,6 +138,7 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
                                   esp_ike_aead_t expected_aead,
                                   int expect_prf,
                                   int expect_ke, esp_ike_kem_t expected_kem,
+                                  esp_ike_kem_t expected_addke1,
                                   uint8_t *out_proposal_num,
                                   uint32_t *out_spi);
 

@@ -283,39 +283,43 @@ const esp_crypto_vtable_t *ikev2_aead_vtable(esp_ike_aead_t aead) {
     }
 }
 
+static int kem_is_mlkem768(esp_ike_kem_t kem) {
+    return (kem == ESP_IKE_KEM_MLKEM768 || kem == ESP_IKE_KEM_MLKEM768_IANA);
+}
+
 int ikev2_kem_is_supported(esp_ike_kem_t kem) {
     return (kem == ESP_IKE_KEM_X25519 ||
-            kem == ESP_IKE_KEM_MLKEM768 ||
+            kem_is_mlkem768(kem) ||
             kem == ESP_IKE_KEM_XWING);
 }
 
 size_t ikev2_kem_pk_len(esp_ike_kem_t kem) {
-    if (kem == ESP_IKE_KEM_X25519)   return XW_X25519_BYTES;
-    if (kem == ESP_IKE_KEM_MLKEM768) return xw_kem_mlkem768()->pk_bytes;
+    if (kem == ESP_IKE_KEM_X25519) return XW_X25519_BYTES;
+    if (kem_is_mlkem768(kem))      return xw_kem_mlkem768()->pk_bytes;
     return xw_kem_xwing()->pk_bytes;
 }
 
 size_t ikev2_kem_ct_len(esp_ike_kem_t kem) {
-    if (kem == ESP_IKE_KEM_X25519)   return XW_X25519_BYTES;
-    if (kem == ESP_IKE_KEM_MLKEM768) return xw_kem_mlkem768()->ct_bytes;
+    if (kem == ESP_IKE_KEM_X25519) return XW_X25519_BYTES;
+    if (kem_is_mlkem768(kem))      return xw_kem_mlkem768()->ct_bytes;
     return xw_kem_xwing()->ct_bytes;
 }
 
 size_t ikev2_kem_sk_len(esp_ike_kem_t kem) {
-    if (kem == ESP_IKE_KEM_X25519)   return XW_X25519_BYTES;
-    if (kem == ESP_IKE_KEM_MLKEM768) return xw_kem_mlkem768()->sk_bytes;
+    if (kem == ESP_IKE_KEM_X25519) return XW_X25519_BYTES;
+    if (kem_is_mlkem768(kem))      return xw_kem_mlkem768()->sk_bytes;
     return xw_kem_xwing()->sk_bytes;
 }
 
 size_t ikev2_kem_keygen_seed_len(esp_ike_kem_t kem) {
-    if (kem == ESP_IKE_KEM_X25519)   return XW_X25519_BYTES;
-    if (kem == ESP_IKE_KEM_MLKEM768) return xw_kem_mlkem768()->keygen_seed_bytes;
+    if (kem == ESP_IKE_KEM_X25519) return XW_X25519_BYTES;
+    if (kem_is_mlkem768(kem))      return xw_kem_mlkem768()->keygen_seed_bytes;
     return xw_kem_xwing()->keygen_seed_bytes;
 }
 
 size_t ikev2_kem_encaps_seed_len(esp_ike_kem_t kem) {
-    if (kem == ESP_IKE_KEM_X25519)   return XW_X25519_BYTES;
-    if (kem == ESP_IKE_KEM_MLKEM768) return xw_kem_mlkem768()->encaps_seed_bytes;
+    if (kem == ESP_IKE_KEM_X25519) return XW_X25519_BYTES;
+    if (kem_is_mlkem768(kem))      return xw_kem_mlkem768()->encaps_seed_bytes;
     return xw_kem_xwing()->encaps_seed_bytes;
 }
 
@@ -323,7 +327,7 @@ void ikev2_kem_keygen(esp_ike_kem_t kem, uint8_t *pk, uint8_t *sk, const uint8_t
     if (kem == ESP_IKE_KEM_X25519) {
         memcpy(sk, seed, XW_X25519_BYTES);
         xw_x25519_base(pk, sk);
-    } else if (kem == ESP_IKE_KEM_MLKEM768) {
+    } else if (kem_is_mlkem768(kem)) {
         xw_kem_mlkem768()->keygen_derand(pk, sk, seed);
     } else {
         xw_kem_xwing()->keygen_derand(pk, sk, seed);
@@ -339,7 +343,7 @@ int ikev2_kem_encaps(esp_ike_kem_t kem, uint8_t *ct, uint8_t ss[32],
         xw_x25519(ss, eseed, pk);
         return esp_ct_memeq(ss, zero, 32u) ? -1 : 0;
     }
-    if (kem == ESP_IKE_KEM_MLKEM768) {
+    if (kem_is_mlkem768(kem)) {
         return xw_kem_mlkem768()->encaps_derand(ct, ss, pk, eseed);
     }
     return xw_kem_xwing()->encaps_derand(ct, ss, pk, eseed);
@@ -353,7 +357,7 @@ int ikev2_kem_decaps(esp_ike_kem_t kem, uint8_t ss[32],
         xw_x25519(ss, sk, ct);
         return esp_ct_memeq(ss, zero, 32u) ? -1 : 0;
     }
-    if (kem == ESP_IKE_KEM_MLKEM768) {
+    if (kem_is_mlkem768(kem)) {
         return xw_kem_mlkem768()->decaps(ss, ct, sk);
     }
     return xw_kem_xwing()->decaps(ss, ct, sk);
@@ -393,6 +397,59 @@ void ikev2_derive_ike_keys(esp_ike_ctx_t *ike, const uint8_t shared_secret[32]) 
     esp_secure_zero(skeyseed, sizeof(skeyseed));
     esp_secure_zero(seed, sizeof(seed));
     esp_secure_zero(keymat, sizeof(keymat));
+}
+
+/* RFC 9370 §2.2.2: SKEYSEED(1) = prf(SK_d(0), SK_1 | Ni | Nr) -> re-derive IKE SA keys */
+void ikev2_update_ike_keys_intermediate(esp_ike_ctx_t *ike, const uint8_t shared_secret[32]) {
+    uint8_t in_seed[32u + ESP_IKE_NONCE_SIZE * 2u];
+    uint8_t skeyseed[32];
+    uint8_t seed[ESP_IKE_NONCE_SIZE * 2u + 16u];
+    uint8_t keymat[IKE_KEYMAT_SIZE];
+
+    memcpy(in_seed,                          shared_secret, 32u);
+    memcpy(in_seed + 32u,                    ike->nonce_i,  ESP_IKE_NONCE_SIZE);
+    memcpy(in_seed + 32u + ESP_IKE_NONCE_SIZE, ike->nonce_r, ESP_IKE_NONCE_SIZE);
+
+    ikev2_prf_hmac_sha256(ike->sk_d, 32u, in_seed, sizeof(in_seed), skeyseed);
+
+    memcpy(seed,                      ike->nonce_i, ESP_IKE_NONCE_SIZE);
+    memcpy(seed + ESP_IKE_NONCE_SIZE, ike->nonce_r, ESP_IKE_NONCE_SIZE);
+    ikev2_store_be64(seed + 64u, ike->spi_i);
+    ikev2_store_be64(seed + 72u, ike->spi_r);
+
+    prf_plus(skeyseed, seed, sizeof(seed), keymat, sizeof(keymat));
+
+    memcpy(ike->sk_d,       keymat +   0u, 32u);
+    memcpy(ike->sk_ei,      keymat +  32u, 32u);
+    memcpy(ike->sk_ei_salt, keymat +  64u,  4u);
+    memcpy(ike->sk_er,      keymat +  68u, 32u);
+    memcpy(ike->sk_er_salt, keymat + 100u,  4u);
+    memcpy(ike->sk_pi,      keymat + 104u, 32u);
+    memcpy(ike->sk_pr,      keymat + 136u, 32u);
+
+    esp_secure_zero(in_seed, sizeof(in_seed));
+    esp_secure_zero(skeyseed, sizeof(skeyseed));
+    esp_secure_zero(seed, sizeof(seed));
+    esp_secure_zero(keymat, sizeof(keymat));
+}
+
+/* RFC 9242 §3.3.2: IntAuth = prf(SK_p, IKE_HDR(unfragmented) | decrypted_inner_payloads) */
+void ikev2_compute_int_auth(const uint8_t sk_p[32],
+                            uint64_t spi_i, uint64_t spi_r, uint8_t flags,
+                            const uint8_t *inner_plain, size_t inner_len,
+                            uint8_t out_int_auth[32]) {
+    uint8_t hdr[ESP_IKE_HDR_SIZE];
+    uint32_t total = (uint32_t)(ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE +
+                                IKE_SK_IV_SIZE + inner_len + 1u + IKE_SK_ICV_SIZE);
+    esp_ike_hmac_ctx_t h;
+
+    ikev2_write_ike_hdr(hdr, spi_i, spi_r, (uint8_t)ESP_IKE_PAYLOAD_SK,
+                        (uint8_t)ESP_IKE_EXCH_INTERMEDIATE, flags, 1u, total);
+    ikev2_hmac_sha256_init(&h, sk_p, 32u);
+    ikev2_hmac_sha256_update(&h, hdr, sizeof(hdr));
+    ikev2_hmac_sha256_update(&h, inner_plain, inner_len);
+    ikev2_hmac_sha256_final(&h, out_int_auth);
+    esp_secure_zero(&h, sizeof(h));
 }
 
 esp_ike_err_t ikev2_install_child_sas(esp_ike_ctx_t *ike,
@@ -485,6 +542,7 @@ void ikev2_compute_psk_auth(const esp_ike_hmac_ctx_t *init_hmac,
                              const uint8_t peer_nonce[ESP_IKE_NONCE_SIZE],
                              const uint8_t sk_p[32],
                              const uint8_t *id_body, size_t id_body_len,
+                             const uint8_t *int_auth, size_t int_auth_len,
                              uint8_t auth_out[32]) {
     esp_ike_hmac_ctx_t h = *init_hmac;
     uint8_t mac_id[32];
@@ -492,6 +550,9 @@ void ikev2_compute_psk_auth(const esp_ike_hmac_ctx_t *init_hmac,
     ikev2_prf_hmac_sha256(sk_p, 32u, id_body, id_body_len, mac_id);
     ikev2_hmac_sha256_update(&h, peer_nonce, ESP_IKE_NONCE_SIZE);
     ikev2_hmac_sha256_update(&h, mac_id, sizeof(mac_id));
+    if (int_auth != NULL && int_auth_len > 0u) {
+        ikev2_hmac_sha256_update(&h, int_auth, int_auth_len);
+    }
     ikev2_hmac_sha256_final(&h, auth_out);
 
     esp_secure_zero(mac_id, sizeof(mac_id));

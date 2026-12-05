@@ -62,7 +62,8 @@ typedef enum {
     ESP_IKE_EXCH_SA_INIT         = 34u,
     ESP_IKE_EXCH_AUTH            = 35u,
     ESP_IKE_EXCH_CREATE_CHILD_SA = 36u,
-    ESP_IKE_EXCH_INFORMATIONAL   = 37u
+    ESP_IKE_EXCH_INFORMATIONAL   = 37u,
+    ESP_IKE_EXCH_INTERMEDIATE    = 43u  /**< RFC 9242 / RFC 9370 IKE_INTERMEDIATE. */
 } esp_ike_exchange_t;
 
 /** @brief IKEv2 Payload Types (RFC 7296 §3.2). */
@@ -96,7 +97,8 @@ typedef enum {
     ESP_IKE_NOTIFY_REKEY_SA                     = 16393u,
     ESP_IKE_NOTIFY_MOBIKE_SUPPORTED             = 16396u, /**< RFC 4555 §3.4. */
     ESP_IKE_NOTIFY_UPDATE_SA_ADDRESSES          = 16400u, /**< RFC 4555 §3.5. */
-    ESP_IKE_NOTIFY_FRAGMENTATION_SUPPORTED      = 16430u  /**< RFC 7383 §2.4. */
+    ESP_IKE_NOTIFY_FRAGMENTATION_SUPPORTED      = 16430u, /**< RFC 7383 §2.4. */
+    ESP_IKE_NOTIFY_INTERMEDIATE_EXCH_SUPPORTED  = 16438u  /**< RFC 9242 §3.2. */
 } esp_ike_notify_t;
 
 /** @brief Supported IANA AEAD Transform IDs for IKEv2 SK and Child ESP SAs. */
@@ -107,9 +109,11 @@ typedef enum {
 
 /** @brief Supported Key Exchange / KEM Transform IDs. */
 typedef enum {
-    ESP_IKE_KEM_X25519   = 31u,     /**< RFC 8031 Curve25519 raw DH (strongSwan compatible). */
-    ESP_IKE_KEM_MLKEM768 = 0x8001u, /**< NIST FIPS 203 ML-KEM-768 (pure PQ, private-use ID). */
-    ESP_IKE_KEM_XWING    = 0x8002u  /**< CFRG X-Wing hybrid PQ KEM (private-use ID). */
+    ESP_IKE_KEM_NONE          = 0u,      /**< Disabled (for optional ADDKE1). */
+    ESP_IKE_KEM_X25519        = 31u,     /**< RFC 8031 Curve25519 raw DH (strongSwan compatible). */
+    ESP_IKE_KEM_MLKEM768_IANA = 36u,     /**< IANA ML-KEM-768 for RFC 9370 ADDKE / strongSwan 6.0. */
+    ESP_IKE_KEM_MLKEM768      = 0x8001u, /**< NIST FIPS 203 ML-KEM-768 (private-use ID). */
+    ESP_IKE_KEM_XWING         = 0x8002u  /**< CFRG X-Wing hybrid PQ KEM (private-use ID). */
 } esp_ike_kem_t;
 
 /** @brief IKEv2 Identification Types (RFC 7296 §3.5). */
@@ -129,11 +133,13 @@ typedef enum {
     ESP_IKE_STATE_UNINITIALIZED = 0,
     ESP_IKE_STATE_IDLE          = 1, /**< Configured; ready to start or accept IKE_SA_INIT. */
     ESP_IKE_STATE_INIT_SENT     = 2, /**< Initiator sent IKE_SA_INIT, awaiting response. */
-    ESP_IKE_STATE_INIT_DONE     = 3, /**< Responder replied to IKE_SA_INIT, awaiting IKE_AUTH. */
-    ESP_IKE_STATE_AUTH_SENT     = 4, /**< Initiator sent IKE_AUTH, awaiting response. */
-    ESP_IKE_STATE_ESTABLISHED   = 5, /**< IKE SA & Child ESP SAs active and installed. */
-    ESP_IKE_STATE_REKEY_SENT    = 6, /**< Initiator sent CREATE_CHILD_SA, awaiting response. */
-    ESP_IKE_STATE_CLOSED        = 7  /**< Session torn down and keys wiped. */
+    ESP_IKE_STATE_INIT_DONE         = 3, /**< Responder replied to IKE_SA_INIT, awaiting IKE_AUTH/INTERMEDIATE. */
+    ESP_IKE_STATE_INTERMEDIATE_SENT = 4, /**< Initiator sent RFC 9370 IKE_INTERMEDIATE, awaiting reply. */
+    ESP_IKE_STATE_INTERMEDIATE_DONE = 5, /**< Responder replied to IKE_INTERMEDIATE, awaiting IKE_AUTH. */
+    ESP_IKE_STATE_AUTH_SENT         = 6, /**< Initiator sent IKE_AUTH, awaiting response. */
+    ESP_IKE_STATE_ESTABLISHED       = 7, /**< IKE SA & Child ESP SAs active and installed. */
+    ESP_IKE_STATE_REKEY_SENT        = 8, /**< Initiator sent CREATE_CHILD_SA, awaiting response. */
+    ESP_IKE_STATE_CLOSED            = 9  /**< Session torn down and keys wiped. */
 } esp_ike_state_t;
 
 /** @brief Return status codes for IKEv2 control-plane operations. */
@@ -192,7 +198,8 @@ typedef struct {
 typedef struct {
     esp_ike_role_t    role;
     esp_ike_aead_t    aead;             /**< AEAD suite for IKE SK and Child ESP SAs. */
-    esp_ike_kem_t     kem;              /**< KEM / DH group (X25519, ML-KEM-768, or X-Wing). */
+    esp_ike_kem_t     kem;              /**< Primary KEM / DH group (X25519, ML-KEM-768, or X-Wing). */
+    esp_ike_kem_t     addke1;           /**< Optional RFC 9370 ADDKE1 KEM (e.g. ESP_IKE_KEM_MLKEM768_IANA). */
     esp_ike_id_type_t id_type;          /**< Identity type (0 defaults to ESP_IKE_ID_FQDN). */
     const uint8_t    *psk;              /**< Pre-shared authentication key bytes. */
     size_t            psk_len;          /**< PSK length (1..ESP_IKE_MAX_PSK_SIZE). */
@@ -248,6 +255,12 @@ typedef struct {
     esp_ike_role_t     role;
     esp_ike_aead_t     aead;
     esp_ike_kem_t      kem;
+    esp_ike_kem_t      addke1;
+    uint8_t            intermediate_negotiated;
+    uint8_t            pending_int_key_update;
+    uint8_t            pending_int_ss[32];
+    uint8_t            int_auth_i[32];  /**< RFC 9242 §3.3.2 IntAuth for Initiator's IKE_INTERMEDIATE. */
+    uint8_t            int_auth_r[32];  /**< RFC 9242 §3.3.2 IntAuth for Responder's IKE_INTERMEDIATE. */
     esp_ike_id_type_t  id_type;
 
     /* IKE SA identifiers and sequence tracking */
