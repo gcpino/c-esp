@@ -3,37 +3,22 @@
  * @brief RFC 4303 and RFC 7634 in-place ESP packet encapsulation and decapsulation.
  */
 #include "esp/esp.h"
-
-static inline uint32_t load32_be(const uint8_t s[4])
-{
-    return ((uint32_t)s[0] << 24u) |
-           ((uint32_t)s[1] << 16u) |
-           ((uint32_t)s[2] << 8u)  |
-           ((uint32_t)s[3]);
-}
-
-static inline void store32_be(uint8_t d[4], uint32_t v)
-{
-    d[0] = (uint8_t)((v >> 24u) & 0xFFu);
-    d[1] = (uint8_t)((v >> 16u) & 0xFFu);
-    d[2] = (uint8_t)((v >> 8u) & 0xFFu);
-    d[3] = (uint8_t)(v & 0xFFu);
-}
+#include "esp_endian.h"
 
 static size_t esp_build_aad(uint32_t spi, uint64_t seq64, uint8_t enable_esn, uint8_t aad[12])
 {
     uint32_t seq_low  = (uint32_t)(seq64 & 0xFFFFFFFFULL);
     uint32_t seq_high = (uint32_t)(seq64 >> 32u);
 
-    store32_be(aad + 0u, spi);
+    esp_store32_be(aad + 0u, spi);
     if (enable_esn != 0u) {
         /* RFC 4303 Appendix A2.2 & RFC 7634 §2.1: 96-bit ESN AAD = SPI (32b) || SeqHigh (32b) || SeqLow (32b) */
-        store32_be(aad + 4u, seq_high);
-        store32_be(aad + 8u, seq_low);
+        esp_store32_be(aad + 4u, seq_high);
+        esp_store32_be(aad + 8u, seq_low);
         return 12u;
     } else {
         /* Standard 64-bit AAD = SPI (32b) || SeqLow (32b) */
-        store32_be(aad + 4u, seq_low);
+        esp_store32_be(aad + 4u, seq_low);
         return 8u;
     }
 }
@@ -68,8 +53,8 @@ esp_err_t esp_packet_seal_raw(const esp_crypto_vtable_t *crypto,
     }
 
     /* 1. Write 16-byte ESP Header: SPI (4B BE) || SeqLow (4B BE) || IV (8B) */
-    store32_be(buf + 0u, spi);
-    store32_be(buf + 4u, (uint32_t)(seq64 & 0xFFFFFFFFULL));
+    esp_store32_be(buf + 0u, spi);
+    esp_store32_be(buf + 4u, (uint32_t)(seq64 & 0xFFFFFFFFULL));
     for (size_t i = 0u; i < ESP_IV_SIZE; ++i) {
         buf[8u + i] = iv[i];
     }
@@ -130,8 +115,8 @@ esp_err_t esp_packet_open_raw(const esp_crypto_vtable_t *crypto,
         return ESP_ERR_BUFFER_TOO_SMALL;
     }
 
-    uint32_t pkt_spi     = load32_be(buf + 0u);
-    uint32_t pkt_seq_low = load32_be(buf + 4u);
+    uint32_t pkt_spi     = esp_load32_be(buf + 0u);
+    uint32_t pkt_seq_low = esp_load32_be(buf + 4u);
     if (pkt_spi != expected_spi || pkt_seq_low != (uint32_t)(seq64 & 0xFFFFFFFFULL)) {
         return ESP_ERR_INVALID_ARG;
     }

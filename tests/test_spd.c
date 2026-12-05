@@ -157,6 +157,20 @@ static int test_ipv4_packet_classification_and_malformed_drop(void)
     ASSERT_TRUE(esp_spd_classify_ipv4(&spd, ipv4_udp, 14u, &spi) == ESP_SPD_DISCARD,
                 "truncated IPv4 packet was not discarded");
 
+    /* RFC 4301 §7: Non-initial IPv4 fragment (frag_off > 0) must be discarded even when default=BYPASS */
+    {
+        esp_spd_t spd_bypass;
+        esp_spd_init(&spd_bypass, ESP_SPD_BYPASS);
+        ASSERT_TRUE(esp_spd_add_rule(&spd_bypass, &r_udp) == ESP_OK, "add r_udp bypass");
+
+        uint8_t frag2[28];
+        memcpy(frag2, ipv4_udp, sizeof(ipv4_udp));
+        frag2[6] = 0x00u;
+        frag2[7] = 0x10u; /* frag_off = 16 (non-initial fragment) */
+        ASSERT_TRUE(esp_spd_classify_ipv4(&spd_bypass, frag2, sizeof(frag2), &spi) == ESP_SPD_DISCARD,
+                    "non-initial IPv4 fragment bypassed port-specific PROTECT rule");
+    }
+
     return 0;
 }
 

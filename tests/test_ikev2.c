@@ -239,6 +239,18 @@ static void test_auto_rekey_and_overlap(void) {
     assert_esp_roundtrip(&esp_a, &esp_b, "post-rekey-pkt", now_ns, NULL);
     assert_esp_roundtrip(&esp_b, &esp_a, "post-rekey-reply", now_ns, NULL);
 
+    /* RFC 7296 §2.17: Responder-initiated CREATE_CHILD_SA rekey must also match TX/RX keys */
+    {
+        now_ns += 100000000ULL;
+        CHECK(esp_ike_rekey_child_sa(&ike_b, m1, sizeof(m1), &l1) == ESP_IKE_OK, "resp rekey req");
+        CHECK(esp_ike_recv(&ike_a, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_CHILD_SA_REKEYED, "init handles resp rekey");
+        CHECK(esp_ike_recv(&ike_b, m2, l2, now_ns, NULL, 0u, &l3, &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_CHILD_SA_REKEYED, "resp finishes rekey");
+        assert_esp_roundtrip(&esp_a, &esp_b, "post-resp-rekey-a2b", now_ns, NULL);
+        assert_esp_roundtrip(&esp_b, &esp_a, "post-resp-rekey-b2a", now_ns, NULL);
+    }
+
     /* Delayed in-flight packet encrypted under OLD SA still decrypts during overlap! */
     {
         size_t off = 0u, plen = 0u;
@@ -896,7 +908,44 @@ static void test_rfc7383_fragmentation(void) {
     }
     CHECK(nfrags == 3u, "X-Wing CREATE_CHILD_SA response splits into 3 fragments at 576 B MTU");
 
-    /* Deliver response fragments in reverse order (3, 2, 1) to Initiator */
+    /* Deliver response fragments in reverse order (3, 2, 1) to Initiator —
+     * first simulate ALL 3 response fragments lost in transit and verify Responder replays all 3! */
+    {
+        uint8_t req_retx[ESP_IKE_MAX_FRAGS][ESP_IKE_MAX_MSG_SIZE];
+        size_t req_retx_lens[ESP_IKE_MAX_FRAGS];
+        uint64_t next_dl = 0u;
+        size_t rn = 1u;
+        now_ns += 4000000000ULL;
+        CHECK(esp_ike_poll(&ike_a, now_ns, &next_dl, req_retx[0], sizeof(req_retx[0]), &req_retx_lens[0], &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_RETRANSMIT, "i retx frag 1 after lost resp");
+        for (;;) {
+            size_t fl = 0u;
+            CHECK(esp_ike_next_fragment(&ike_a, req_retx[rn], sizeof(req_retx[rn]), &fl) == ESP_IKE_OK, "i retx next");
+            if (fl == 0u) break;
+            req_retx_lens[rn++] = fl;
+        }
+        CHECK(rn == 3u, "i retx emitted 3 frags");
+
+        CHECK(esp_ike_recv(&ike_b, req_retx[0], req_retx_lens[0], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_FRAGMENT_RECV, "r retx rx frag 1");
+        CHECK(esp_ike_recv(&ike_b, req_retx[1], req_retx_lens[1], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_FRAGMENT_RECV, "r retx rx frag 2");
+        CHECK(esp_ike_recv(&ike_b, req_retx[2], req_retx_lens[2], now_ns, frags[0], sizeof(frags[0]), &flens[0], &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_NONE && flens[0] <= 576u && flens[0] > 0u,
+              "r replays cached fragmented CREATE_CHILD_SA frag 1");
+        CHECK(ike_b.rekey_count == 1u, "responder did not double-rekey on retransmit");
+
+        nfrags = 1u;
+        for (;;) {
+            size_t fl = 0u;
+            CHECK(esp_ike_next_fragment(&ike_b, frags[nfrags], sizeof(frags[nfrags]), &fl) == ESP_IKE_OK, "r replay next frag");
+            if (fl == 0u) break;
+            CHECK(fl <= 576u, "r replay frag k <= 576B");
+            flens[nfrags++] = fl;
+        }
+        CHECK(nfrags == 3u, "r replayed all 3 fragmented CREATE_CHILD_SA response fragments");
+    }
+
     CHECK(esp_ike_recv(&ike_a, frags[2], flens[2], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
           ev == ESP_IKE_EVENT_FRAGMENT_RECV, "i rx resp frag 3");
     CHECK(esp_ike_recv(&ike_a, frags[1], flens[1], now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&

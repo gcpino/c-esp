@@ -10,37 +10,7 @@
  *   - Verify-then-decrypt: GHASH tag is verified via `esp_ct_memeq()` prior to AES-CTR decryption.
  */
 #include "esp/esp_crypto.h"
-
-/* --------------------------------------------------------------------------
- * Endianness Helpers
- * -------------------------------------------------------------------------- */
-
-static inline uint32_t load32_be(const uint8_t s[4])
-{
-    return ((uint32_t)s[0] << 24u) |
-           ((uint32_t)s[1] << 16u) |
-           ((uint32_t)s[2] << 8u)  |
-           ((uint32_t)s[3]);
-}
-
-static inline void store32_be(uint8_t d[4], uint32_t v)
-{
-    d[0] = (uint8_t)((v >> 24u) & 0xFFu);
-    d[1] = (uint8_t)((v >> 16u) & 0xFFu);
-    d[2] = (uint8_t)((v >> 8u) & 0xFFu);
-    d[3] = (uint8_t)(v & 0xFFu);
-}
-
-static inline uint64_t load64_be(const uint8_t s[8])
-{
-    return ((uint64_t)load32_be(s) << 32u) | (uint64_t)load32_be(s + 4u);
-}
-
-static inline void store64_be(uint8_t d[8], uint64_t v)
-{
-    store32_be(d, (uint32_t)(v >> 32u));
-    store32_be(d + 4u, (uint32_t)(v & 0xFFFFFFFFULL));
-}
+#include "esp_endian.h"
 
 /* --------------------------------------------------------------------------
  * Table-Free Constant-Time GF(2^8) Arithmetic & AES-256 (FIPS 197)
@@ -195,10 +165,10 @@ static inline uint64_t ct_select_u64(uint32_t mask, uint64_t a, uint64_t b)
 
 static void ghash_mul_block(uint8_t y[16], const uint8_t h[16])
 {
-    uint64_t x_hi = load64_be(y);
-    uint64_t x_lo = load64_be(y + 8u);
-    uint64_t v_hi = load64_be(h);
-    uint64_t v_lo = load64_be(h + 8u);
+    uint64_t x_hi = esp_load64_be(y);
+    uint64_t x_lo = esp_load64_be(y + 8u);
+    uint64_t v_hi = esp_load64_be(h);
+    uint64_t v_lo = esp_load64_be(h + 8u);
     uint64_t z_hi = 0ULL;
     uint64_t z_lo = 0ULL;
 
@@ -224,8 +194,8 @@ static void ghash_mul_block(uint8_t y[16], const uint8_t h[16])
         v_hi = (v_hi >> 1u) ^ ((uint64_t)esp_ct_select_u32(0u - lsb, 0xE1000000u, 0u) << 32u);
     }
 
-    store64_be(y, z_hi);
-    store64_be(y + 8u, z_lo);
+    esp_store64_be(y, z_hi);
+    esp_store64_be(y + 8u, z_lo);
 }
 
 static void ghash_update_padded(uint8_t y[16], const uint8_t h[16],
@@ -266,7 +236,7 @@ static void aes256_ctr_xor(const uint8_t rk[240], const uint8_t nonce[12],
         if (chunk > 16u) {
             chunk = 16u;
         }
-        store32_be(cb + 12u, ctr);
+        esp_store32_be(cb + 12u, ctr);
         aes256_encrypt_block(rk, cb, ks);
         for (size_t i = 0u; i < chunk; ++i) {
             buf[offset + i] ^= ks[i];
@@ -301,8 +271,8 @@ static void aes256_gcm_compute_tag(const uint8_t rk[240], const uint8_t nonce[12
     }
 
     /* Length block in bits: [len(A)64_BE || len(C)64_BE] */
-    store64_be(len_b + 0u, (uint64_t)aad_len * 8ULL);
-    store64_be(len_b + 8u, (uint64_t)ct_len * 8ULL);
+    esp_store64_be(len_b + 0u, (uint64_t)aad_len * 8ULL);
+    esp_store64_be(len_b + 8u, (uint64_t)ct_len * 8ULL);
     for (size_t i = 0u; i < 16u; ++i) {
         y[i] ^= len_b[i];
     }
@@ -312,7 +282,7 @@ static void aes256_gcm_compute_tag(const uint8_t rk[240], const uint8_t nonce[12
     for (size_t i = 0u; i < 12u; ++i) {
         j0[i] = nonce[i];
     }
-    store32_be(j0 + 12u, 1u);
+    esp_store32_be(j0 + 12u, 1u);
     aes256_encrypt_block(rk, j0, ej0);
 
     for (size_t i = 0u; i < 16u; ++i) {

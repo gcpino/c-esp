@@ -106,6 +106,7 @@ esp_ike_err_t ikev2_install_child_sas(esp_ike_ctx_t *ike,
                                       const uint8_t *pfs_ss, size_t pfs_ss_len,
                                       const uint8_t ni[ESP_IKE_NONCE_SIZE],
                                       const uint8_t nr[ESP_IKE_NONCE_SIZE],
+                                      int child_is_initiator,
                                       int is_rekey, uint64_t now_ns);
 esp_ike_err_t ikev2_generate_valid_child_spi(esp_ike_ctx_t *ike, uint32_t *out_spi);
 void ikev2_compute_psk_auth(const esp_ike_hmac_ctx_t *init_hmac,
@@ -145,7 +146,8 @@ size_t ikev2_write_pl_hdr(uint8_t *buf, uint8_t next_pl, uint16_t pl_len);
 size_t ikev2_write_notify_payload(uint8_t *buf, uint8_t next_pl,
                                   uint8_t proto, const uint8_t *spi, uint8_t spi_len,
                                   uint16_t ntype, const uint8_t *ndata, size_t ndata_len);
-void   ikev2_emit_unencrypted_notify(uint64_t spi_i, uint64_t spi_r,
+void   ikev2_emit_unencrypted_notify(const esp_ike_ctx_t *ike,
+                                     uint64_t spi_i, uint64_t spi_r,
                                      uint8_t exch, uint32_t msg_id,
                                      uint16_t ntype, const uint8_t *ndata, size_t ndata_len,
                                      uint8_t *out_buf, size_t out_cap, size_t *out_len);

@@ -4,19 +4,7 @@
  */
 #include "esp/esp_spd.h"
 #include "esp/esp_crypto.h"
-
-static inline uint16_t load16_be(const uint8_t s[2])
-{
-    return (uint16_t)(((uint16_t)s[0] << 8u) | (uint16_t)s[1]);
-}
-
-static inline uint32_t load32_be(const uint8_t s[4])
-{
-    return ((uint32_t)s[0] << 24u) |
-           ((uint32_t)s[1] << 16u) |
-           ((uint32_t)s[2] << 8u)  |
-           ((uint32_t)s[3]);
-}
+#include "esp_endian.h"
 
 void esp_spd_init(esp_spd_t *spd, esp_spd_action_t default_action)
 {
@@ -115,28 +103,32 @@ esp_err_t esp_spd_extract_ipv4(const uint8_t *pkt, size_t pkt_len,
     }
 
     size_t hdr_len   = (size_t)ihl * 4u;
-    size_t total_len = (size_t)load16_be(pkt + 2u);
+    size_t total_len = (size_t)esp_load16_be(pkt + 2u);
     if (pkt_len < hdr_len || total_len < hdr_len || total_len > pkt_len) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint16_t frag_field = load16_be(pkt + 6u);
+    uint16_t frag_field = esp_load16_be(pkt + 6u);
     uint16_t frag_off   = (uint16_t)(frag_field & 0x1FFFu);
-    uint8_t  proto      = pkt[9];
+    if (frag_off != 0u) {
+        /* RFC 4301 §7: reject non-initial IPv4 fragments before SPD lookup
+         * so they cannot bypass port-specific PROTECT rules when default=BYPASS. */
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t proto = pkt[9];
 
-    out_tuple->src_ip   = load32_be(pkt + 12u);
-    out_tuple->dst_ip   = load32_be(pkt + 16u);
+    out_tuple->src_ip   = esp_load32_be(pkt + 12u);
+    out_tuple->dst_ip   = esp_load32_be(pkt + 16u);
     out_tuple->protocol = proto;
     out_tuple->src_port = 0u;
     out_tuple->dst_port = 0u;
 
-    /* Extract TCP/UDP ports only on non-fragmented or initial fragment (offset == 0) */
-    if (frag_off == 0u && (proto == 6u || proto == 17u)) {
+    if (proto == 6u || proto == 17u) {
         if (total_len < (hdr_len + 4u)) {
             return ESP_ERR_INVALID_ARG;
         }
-        out_tuple->src_port = load16_be(pkt + hdr_len + 0u);
-        out_tuple->dst_port = load16_be(pkt + hdr_len + 2u);
+        out_tuple->src_port = esp_load16_be(pkt + hdr_len + 0u);
+        out_tuple->dst_port = esp_load16_be(pkt + hdr_len + 2u);
     }
 
     return ESP_OK;

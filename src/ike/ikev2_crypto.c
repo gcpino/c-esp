@@ -399,6 +399,7 @@ esp_ike_err_t ikev2_install_child_sas(esp_ike_ctx_t *ike,
                                        const uint8_t *pfs_ss, size_t pfs_ss_len,
                                        const uint8_t ni[ESP_IKE_NONCE_SIZE],
                                        const uint8_t nr[ESP_IKE_NONCE_SIZE],
+                                       int child_is_initiator,
                                        int is_rekey, uint64_t now_ns) {
     uint8_t seed[32u + ESP_IKE_NONCE_SIZE * 2u];
     size_t seed_len = 0u;
@@ -422,7 +423,8 @@ esp_ike_err_t ikev2_install_child_sas(esp_ike_ctx_t *ike,
 
     prf_plus(ike->sk_d, seed, seed_len, keymat, sizeof(keymat));
 
-    if (ike->role == ESP_IKE_ROLE_INITIATOR) {
+    /* RFC 7296 §2.17: first half of KEYMAT is Child-SA-initiator -> responder */
+    if (child_is_initiator) {
         tx_key  = keymat +  0u;
         tx_salt = keymat + 32u;
         rx_key  = keymat + 36u;

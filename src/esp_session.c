@@ -3,21 +3,7 @@
  * @brief Sans-IO IPsec ESP session context, O(1) SA rollover ring, and RFC 4301 lifetime engine.
  */
 #include "esp/esp.h"
-
-static inline uint32_t load32_be(const uint8_t s[4])
-{
-    return ((uint32_t)s[0] << 24u) |
-           ((uint32_t)s[1] << 16u) |
-           ((uint32_t)s[2] << 8u)  |
-           ((uint32_t)s[3]);
-}
-
-static inline void store64_le(uint8_t d[8], uint64_t v)
-{
-    for (size_t i = 0u; i < 8u; ++i) {
-        d[i] = (uint8_t)((v >> (i * 8u)) & 0xFFu);
-    }
-}
+#include "esp_endian.h"
 
 static void esp_sa_init_slot(esp_sa_t *sa, esp_dir_t dir, uint32_t spi,
                              const uint8_t key[32], const uint8_t salt[4],
@@ -341,7 +327,7 @@ esp_err_t esp_encrypt_in_place(esp_context_t *ctx, uint8_t *buf, size_t buf_cap,
     uint64_t next_seq = prev_seq + 1ULL;
 
     uint8_t iv[ESP_IV_SIZE];
-    store64_le(iv, next_seq);
+    esp_store64_le(iv, next_seq);
 
     esp_err_t err = esp_packet_seal_raw(ctx->crypto, sa->spi, next_seq, ctx->enable_esn,
                                         sa->key, sa->salt, iv, buf, buf_cap,
@@ -388,8 +374,8 @@ esp_err_t esp_decrypt_in_place(esp_context_t *ctx, uint8_t *buf, size_t frame_le
         return ESP_ERR_BUFFER_TOO_SMALL;
     }
 
-    uint32_t pkt_spi     = load32_be(buf + 0u);
-    uint32_t pkt_seq_low = load32_be(buf + 4u);
+    uint32_t pkt_spi     = esp_load32_be(buf + 0u);
+    uint32_t pkt_seq_low = esp_load32_be(buf + 4u);
 
     esp_sa_t *sa = esp_lookup_inbound_sa(ctx, pkt_spi);
     if (sa == NULL) {

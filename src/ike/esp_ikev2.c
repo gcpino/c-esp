@@ -220,7 +220,7 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
         uint8_t next_pl, pl_flags;
         uint16_t pl_len;
         if (off + IKE_PL_HDR_SIZE > in_len) {
-            ikev2_emit_unencrypted_notify(ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
+            ikev2_emit_unencrypted_notify(ike, ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
                                     (uint16_t)ESP_IKE_NOTIFY_INVALID_SYNTAX, NULL, 0u,
                                     out_buf, out_cap, out_len);
             return ESP_IKE_ERR_MALFORMED;
@@ -229,7 +229,7 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
         pl_flags = in_buf[off + 1u];
         pl_len   = ikev2_load_be16(in_buf + off + 2u);
         if (pl_len < IKE_PL_HDR_SIZE || off + (size_t)pl_len > in_len) {
-            ikev2_emit_unencrypted_notify(ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
+            ikev2_emit_unencrypted_notify(ike, ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
                                     (uint16_t)ESP_IKE_NOTIFY_INVALID_SYNTAX, NULL, 0u,
                                     out_buf, out_cap, out_len);
             return ESP_IKE_ERR_MALFORMED;
@@ -241,7 +241,7 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
                                 IKE_PROTO_IKE, ike->aead, 1, 1, ike->kem,
                                 &ike->selected_proposal_num, NULL);
             if (err != ESP_IKE_OK) {
-                ikev2_emit_unencrypted_notify(ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
+                ikev2_emit_unencrypted_notify(ike, ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
                                         (uint16_t)ESP_IKE_NOTIFY_NO_PROPOSAL_CHOSEN, NULL, 0u,
                                         out_buf, out_cap, out_len);
                 return err;
@@ -254,7 +254,7 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
             if (ikev2_load_be16(in_buf + off + IKE_PL_HDR_SIZE) != (uint16_t)ike->kem) {
                 uint8_t pref[2];
                 ikev2_store_be16(pref, (uint16_t)ike->kem);
-                ikev2_emit_unencrypted_notify(ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
+                ikev2_emit_unencrypted_notify(ike, ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
                                         (uint16_t)ESP_IKE_NOTIFY_INVALID_KE_PAYLOAD, pref, 2u,
                                         out_buf, out_cap, out_len);
                 return ESP_IKE_ERR_UNSUPPORTED;
@@ -270,7 +270,7 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
         } else if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_NOTIFY) {
             ikev2_parse_notify_body(ike, in_buf + off + IKE_PL_HDR_SIZE, (size_t)pl_len - IKE_PL_HDR_SIZE);
         } else if ((pl_flags & IKE_PL_FLAG_CRITICAL) != 0u) {
-            ikev2_emit_unencrypted_notify(ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
+            ikev2_emit_unencrypted_notify(ike, ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
                                     (uint16_t)ESP_IKE_NOTIFY_UNSUPPORTED_CRITICAL_PAYLOAD,
                                     &pl_type, 1u, out_buf, out_cap, out_len);
             return ESP_IKE_ERR_CRITICAL_PAYLOAD;
@@ -281,7 +281,7 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
     }
 
     if (!got_sa || !got_ni || peer_pk == NULL || peer_pk_len != ikev2_kem_pk_len(ike->kem)) {
-        ikev2_emit_unencrypted_notify(ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
+        ikev2_emit_unencrypted_notify(ike, ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
                                 (uint16_t)ESP_IKE_NOTIFY_INVALID_SYNTAX, NULL, 0u,
                                 out_buf, out_cap, out_len);
         return ESP_IKE_ERR_MALFORMED;
@@ -705,7 +705,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
         return err;
     }
 
-    err = ikev2_install_child_sas(ike, NULL, 0u, ike->nonce_i, ike->nonce_r, 0, now_ns);
+    err = ikev2_install_child_sas(ike, NULL, 0u, ike->nonce_i, ike->nonce_r, 0, 0, now_ns);
     if (err != ESP_IKE_OK) {
         return err;
     }
@@ -904,7 +904,7 @@ static esp_ike_err_t handle_auth_resp(esp_ike_ctx_t *ike,
     ike->negotiated_tsr = chk_tsr;
 
     ike->peer_child_spi = peer_spi;
-    err = ikev2_install_child_sas(ike, NULL, 0u, ike->nonce_i, ike->nonce_r, 0, now_ns);
+    err = ikev2_install_child_sas(ike, NULL, 0u, ike->nonce_i, ike->nonce_r, 1, 0, now_ns);
     if (err != ESP_IKE_OK) {
         return err;
     }
@@ -1022,7 +1022,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
                                              uint32_t msg_id, uint64_t now_ns,
                                              uint8_t *out_buf, size_t out_cap, size_t *out_len,
                                              esp_ike_event_t *out_event) {
-    uint8_t plain[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t *plain = ike->scratch;
     size_t plain_len = 0u;
     uint8_t pl_type = 0u;
     size_t off = 0u;
@@ -1050,7 +1050,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
         return ESP_IKE_ERR_INVALID_ARG;
     }
 
-    err = ikev2_open_sk_message(ike, in_buf, in_len, &pl_type, plain, sizeof(plain), &plain_len);
+    err = ikev2_open_sk_message(ike, in_buf, in_len, &pl_type, plain, sizeof(ike->scratch), &plain_len);
     if (err != ESP_IKE_OK) {
         return err;
     }
@@ -1059,14 +1059,14 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
         uint8_t next_pl, pl_flags;
         uint16_t pl_len;
         if (off + IKE_PL_HDR_SIZE > plain_len) {
-            esp_secure_zero(plain, sizeof(plain));
+            esp_secure_zero(plain, sizeof(ike->scratch));
             return ESP_IKE_ERR_MALFORMED;
         }
         next_pl  = plain[off];
         pl_flags = plain[off + 1u];
         pl_len   = ikev2_load_be16(plain + off + 2u);
         if (pl_len < IKE_PL_HDR_SIZE || off + (size_t)pl_len > plain_len) {
-            esp_secure_zero(plain, sizeof(plain));
+            esp_secure_zero(plain, sizeof(ike->scratch));
             return ESP_IKE_ERR_MALFORMED;
         }
 
@@ -1076,7 +1076,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
                                 IKE_PROTO_ESP, ike->aead, 0, 1, ike->kem,
                                 &prop_num, &peer_spi);
             if (err != ESP_IKE_OK) {
-                esp_secure_zero(plain, sizeof(plain));
+                esp_secure_zero(plain, sizeof(ike->scratch));
                 ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA, msg_id,
                                       (uint16_t)ESP_IKE_NOTIFY_NO_PROPOSAL_CHOSEN,
                                       NULL, 0u, out_buf, out_cap, out_len);
@@ -1085,7 +1085,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
             got_sa = 1;
         } else if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_NONCE) {
             if (pl_len != IKE_PL_HDR_SIZE + ESP_IKE_NONCE_SIZE) {
-                esp_secure_zero(plain, sizeof(plain));
+                esp_secure_zero(plain, sizeof(ike->scratch));
                 return ESP_IKE_ERR_MALFORMED;
             }
             memcpy(peer_nonce, plain + off + IKE_PL_HDR_SIZE, ESP_IKE_NONCE_SIZE);
@@ -1093,7 +1093,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
         } else if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_KE) {
             if (pl_len < IKE_PL_HDR_SIZE + 4u ||
                 ikev2_load_be16(plain + off + IKE_PL_HDR_SIZE) != (uint16_t)ike->kem) {
-                esp_secure_zero(plain, sizeof(plain));
+                esp_secure_zero(plain, sizeof(ike->scratch));
                 return ESP_IKE_ERR_UNSUPPORTED;
             }
             peer_pk     = plain + off + IKE_PL_HDR_SIZE + 4u;
@@ -1111,7 +1111,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
         } else if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_NOTIFY) {
             ikev2_parse_notify_body(ike, plain + off + IKE_PL_HDR_SIZE, (size_t)pl_len - IKE_PL_HDR_SIZE);
         } else if ((pl_flags & IKE_PL_FLAG_CRITICAL) != 0u) {
-            esp_secure_zero(plain, sizeof(plain));
+            esp_secure_zero(plain, sizeof(ike->scratch));
             ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA, msg_id,
                                   (uint16_t)ESP_IKE_NOTIFY_UNSUPPORTED_CRITICAL_PAYLOAD,
                                   &pl_type, 1u, out_buf, out_cap, out_len);
@@ -1124,7 +1124,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
 
     if (!got_sa || !got_nonce || peer_spi < ESP_MIN_VALID_SPI ||
         peer_pk == NULL || peer_pk_len != ikev2_kem_pk_len(ike->kem)) {
-        esp_secure_zero(plain, sizeof(plain));
+        esp_secure_zero(plain, sizeof(ike->scratch));
         return ESP_IKE_ERR_MALFORMED;
     }
 
@@ -1132,7 +1132,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
         esp_ike_ts_t n_tsi, n_tsr;
         if (esp_ike_ts_narrow(&req_tsi, &ike->remote_ts, &n_tsi) != ESP_IKE_OK ||
             esp_ike_ts_narrow(&req_tsr, &ike->local_ts,  &n_tsr) != ESP_IKE_OK) {
-            esp_secure_zero(plain, sizeof(plain));
+            esp_secure_zero(plain, sizeof(ike->scratch));
             ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA, msg_id,
                                   (uint16_t)ESP_IKE_NOTIFY_TS_UNACCEPTABLE,
                                   NULL, 0u, out_buf, out_cap, out_len);
@@ -1145,18 +1145,18 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
     if (ike->rng(ike->rng_ctx, local_nonce, ESP_IKE_NONCE_SIZE) != 0 ||
         ike->rng(ike->rng_ctx, eseed, ikev2_kem_encaps_seed_len(ike->kem)) != 0) {
         esp_secure_zero(eseed, sizeof(eseed));
-        esp_secure_zero(plain, sizeof(plain));
+        esp_secure_zero(plain, sizeof(ike->scratch));
         return ESP_IKE_ERR_RNG_FAILED;
     }
 
     if (ikev2_kem_encaps(ike->kem, ct, ss, peer_pk, eseed) != 0) {
         esp_secure_zero(eseed, sizeof(eseed));
         esp_secure_zero(ss, sizeof(ss));
-        esp_secure_zero(plain, sizeof(plain));
+        esp_secure_zero(plain, sizeof(ike->scratch));
         return ESP_IKE_ERR_CRYPTO;
     }
     esp_secure_zero(eseed, sizeof(eseed));
-    esp_secure_zero(plain, sizeof(plain));
+    esp_secure_zero(plain, sizeof(ike->scratch));
 
     ike->peer_child_spi = peer_spi;
     err = ikev2_generate_valid_child_spi(ike, &ike->local_child_spi);
@@ -1165,7 +1165,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
         return err;
     }
 
-    err = ikev2_install_child_sas(ike, ss, sizeof(ss), peer_nonce, local_nonce, 1, now_ns);
+    err = ikev2_install_child_sas(ike, ss, sizeof(ss), peer_nonce, local_nonce, 0, 1, now_ns);
     esp_secure_zero(ss, sizeof(ss));
     if (err != ESP_IKE_OK) {
         return err;
@@ -1226,7 +1226,7 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
                                               const uint8_t *in_buf, size_t in_len,
                                               uint64_t now_ns,
                                               esp_ike_event_t *out_event) {
-    uint8_t plain[ESP_IKE_MAX_MSG_SIZE];
+    uint8_t *plain = ike->scratch;
     size_t plain_len = 0u;
     uint8_t pl_type = 0u;
     size_t off = 0u;
@@ -1239,7 +1239,7 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
     uint8_t ss[32];
     esp_ike_err_t err;
 
-    err = ikev2_open_sk_message(ike, in_buf, in_len, &pl_type, plain, sizeof(plain), &plain_len);
+    err = ikev2_open_sk_message(ike, in_buf, in_len, &pl_type, plain, sizeof(ike->scratch), &plain_len);
     if (err != ESP_IKE_OK) {
         return err;
     }
@@ -1248,14 +1248,14 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
         uint8_t next_pl, pl_flags;
         uint16_t pl_len;
         if (off + IKE_PL_HDR_SIZE > plain_len) {
-            esp_secure_zero(plain, sizeof(plain));
+            esp_secure_zero(plain, sizeof(ike->scratch));
             return ESP_IKE_ERR_MALFORMED;
         }
         next_pl  = plain[off];
         pl_flags = plain[off + 1u];
         pl_len   = ikev2_load_be16(plain + off + 2u);
         if (pl_len < IKE_PL_HDR_SIZE || off + (size_t)pl_len > plain_len) {
-            esp_secure_zero(plain, sizeof(plain));
+            esp_secure_zero(plain, sizeof(ike->scratch));
             return ESP_IKE_ERR_MALFORMED;
         }
 
@@ -1265,13 +1265,13 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
                                 IKE_PROTO_ESP, ike->aead, 0, 1, ike->kem,
                                 NULL, &peer_spi);
             if (err != ESP_IKE_OK) {
-                esp_secure_zero(plain, sizeof(plain));
+                esp_secure_zero(plain, sizeof(ike->scratch));
                 return err;
             }
             got_sa = 1;
         } else if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_NONCE) {
             if (pl_len != IKE_PL_HDR_SIZE + ESP_IKE_NONCE_SIZE) {
-                esp_secure_zero(plain, sizeof(plain));
+                esp_secure_zero(plain, sizeof(ike->scratch));
                 return ESP_IKE_ERR_MALFORMED;
             }
             memcpy(peer_nonce, plain + off + IKE_PL_HDR_SIZE, ESP_IKE_NONCE_SIZE);
@@ -1279,7 +1279,7 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
         } else if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_KE) {
             if (pl_len < IKE_PL_HDR_SIZE + 4u ||
                 ikev2_load_be16(plain + off + IKE_PL_HDR_SIZE) != (uint16_t)ike->kem) {
-                esp_secure_zero(plain, sizeof(plain));
+                esp_secure_zero(plain, sizeof(ike->scratch));
                 return ESP_IKE_ERR_UNSUPPORTED;
             }
             peer_ct     = plain + off + IKE_PL_HDR_SIZE + 4u;
@@ -1289,7 +1289,7 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
         } else if (pl_type != (uint8_t)ESP_IKE_PAYLOAD_TSI &&
                    pl_type != (uint8_t)ESP_IKE_PAYLOAD_TSR &&
                    (pl_flags & IKE_PL_FLAG_CRITICAL) != 0u) {
-            esp_secure_zero(plain, sizeof(plain));
+            esp_secure_zero(plain, sizeof(ike->scratch));
             return ESP_IKE_ERR_CRITICAL_PAYLOAD;
         }
 
@@ -1299,22 +1299,22 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
 
     if (!got_sa || !got_nonce || peer_spi < ESP_MIN_VALID_SPI ||
         peer_ct == NULL || peer_ct_len != ikev2_kem_ct_len(ike->kem)) {
-        esp_secure_zero(plain, sizeof(plain));
+        esp_secure_zero(plain, sizeof(ike->scratch));
         return ESP_IKE_ERR_MALFORMED;
     }
 
     if (ikev2_kem_decaps(ike->kem, ss, peer_ct, ike->kem_sk) != 0) {
         esp_secure_zero(ss, sizeof(ss));
-        esp_secure_zero(plain, sizeof(plain));
+        esp_secure_zero(plain, sizeof(ike->scratch));
         return ESP_IKE_ERR_CRYPTO;
     }
     esp_secure_zero(ike->kem_sk, sizeof(ike->kem_sk));
     ike->kem_sk_len = 0u;
-    esp_secure_zero(plain, sizeof(plain));
+    esp_secure_zero(plain, sizeof(ike->scratch));
 
     ike->peer_child_spi = peer_spi;
 
-    err = ikev2_install_child_sas(ike, ss, sizeof(ss), ike->nonce_i, peer_nonce, 1, now_ns);
+    err = ikev2_install_child_sas(ike, ss, sizeof(ss), ike->nonce_i, peer_nonce, 1, 1, now_ns);
     esp_secure_zero(ss, sizeof(ss));
     if (err != ESP_IKE_OK) {
         return err;

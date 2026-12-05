@@ -373,14 +373,16 @@ size_t ikev2_write_notify_payload(uint8_t *buf, uint8_t next_pl,
     return off;
 }
 
-void ikev2_emit_unencrypted_notify(uint64_t spi_i, uint64_t spi_r,
+void ikev2_emit_unencrypted_notify(const esp_ike_ctx_t *ike,
+                                    uint64_t spi_i, uint64_t spi_r,
                                     uint8_t exch, uint32_t msg_id,
                                     uint16_t notify_type,
                                     const uint8_t *data, size_t data_len,
                                     uint8_t *out_buf, size_t out_cap, size_t *out_len) {
     size_t pl_len = IKE_PL_HDR_SIZE + 4u + data_len;
     size_t total  = ESP_IKE_HDR_SIZE + pl_len;
-    if (out_buf == NULL || out_len == NULL || out_cap < total) {
+    size_t natt_oh = (ike != NULL && ike->enable_natt) ? ESP_IKE_NATT_MARKER_SIZE : 0u;
+    if (out_buf == NULL || out_len == NULL || out_cap < total + natt_oh) {
         return;
     }
     ikev2_write_ike_hdr(out_buf, spi_i, spi_r, (uint8_t)ESP_IKE_PAYLOAD_NOTIFY,
@@ -388,6 +390,9 @@ void ikev2_emit_unencrypted_notify(uint64_t spi_i, uint64_t spi_r,
     (void)ikev2_write_notify_payload(out_buf + ESP_IKE_HDR_SIZE, (uint8_t)ESP_IKE_PAYLOAD_NONE,
                                IKE_PROTO_NONE, NULL, 0u, notify_type, data, data_len);
     *out_len = total;
+    if (ike != NULL) {
+        (void)ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+    }
 }
 
 void ikev2_cache_tx_request(esp_ike_ctx_t *ike, const uint8_t *buf, size_t len, uint64_t now_ns) {
@@ -412,9 +417,11 @@ void ikev2_clear_tx_pending(esp_ike_ctx_t *ike, uint64_t now_ns) {
     ike->last_tx_len        = 0u;
     ike->tx_req_fragmented  = 0u;
     ike->tx_frag_next       = 0u;
-    ike->tx_frag_total      = 0u;
-    ike->tx_frag_plain_len  = 0u;
-    esp_secure_zero(ike->tx_frag_plain, sizeof(ike->tx_frag_plain));
+    if (!ike->last_resp_fragmented) {
+        ike->tx_frag_total      = 0u;
+        ike->tx_frag_plain_len  = 0u;
+        esp_secure_zero(ike->tx_frag_plain, sizeof(ike->tx_frag_plain));
+    }
     ike->last_rx_ns         = now_ns;
 }
 
@@ -498,8 +505,7 @@ esp_ike_err_t ikev2_build_sk_message(esp_ike_ctx_t *ike, uint8_t exch, uint8_t f
     uint8_t *ct_ptr;
     uint8_t *tag_ptr;
 
-    ike->tx_frag_next  = 0u;
-    ike->tx_frag_total = 0u;
+    ike->tx_frag_next = 0u;
 
     if (aead == NULL) {
         return ESP_IKE_ERR_UNSUPPORTED;
@@ -520,6 +526,7 @@ esp_ike_err_t ikev2_build_sk_message(esp_ike_ctx_t *ike, uint8_t exch, uint8_t f
             return ESP_IKE_ERR_BUFFER_TOO_SMALL;
         }
 
+        ike->last_resp_fragmented = 0u;
         memcpy(ike->tx_frag_plain, inner_buf, inner_len);
         ike->tx_frag_plain_len = inner_len;
         ike->tx_frag_exch      = exch;
@@ -614,8 +621,8 @@ esp_ike_err_t esp_ike_next_fragment(esp_ike_ctx_t *ike,
 
     if (ike->tx_frag_next >= ike->tx_frag_total) {
         ike->tx_frag_next = 0u;
-        /* Keep tx_frag_plain while an in-flight request may still need retransmission. */
-        if (!ike->tx_req_fragmented) {
+        /* Keep tx_frag_plain while an in-flight request or cached response may need retransmission. */
+        if (!ike->tx_req_fragmented && !ike->last_resp_fragmented) {
             ike->tx_frag_total     = 0u;
             ike->tx_frag_plain_len = 0u;
             esp_secure_zero(ike->tx_frag_plain, sizeof(ike->tx_frag_plain));
@@ -631,7 +638,8 @@ esp_ike_err_t ikev2_retransmit_frag1(esp_ike_ctx_t *ike,
     size_t max_chunk, first_len;
     esp_ike_err_t err;
 
-    if (!ike->tx_req_fragmented || ike->tx_frag_total <= 1u || ike->tx_frag_plain_len == 0u) {
+    if ((!ike->tx_req_fragmented && !ike->last_resp_fragmented) ||
+        ike->tx_frag_total <= 1u || ike->tx_frag_plain_len == 0u) {
         return ESP_IKE_ERR_INVALID_STATE;
     }
     max_chunk = skf_max_chunk(ike);
@@ -671,8 +679,10 @@ void ikev2_emit_encrypted_notify(esp_ike_ctx_t *ike, uint8_t exch, uint32_t msg_
                                      IKE_PROTO_NONE, NULL, 0u, notify_type, data, data_len);
     flags = (uint8_t)(IKE_FLAG_RESPONSE |
                       ((ike->role == ESP_IKE_ROLE_INITIATOR) ? IKE_FLAG_INITIATOR : 0u));
-    (void)ikev2_build_sk_message(ike, exch, flags, msg_id, (uint8_t)ESP_IKE_PAYLOAD_NOTIFY,
-                           inner, inner_len, out_buf, out_cap, out_len);
+    if (ikev2_build_sk_message(ike, exch, flags, msg_id, (uint8_t)ESP_IKE_PAYLOAD_NOTIFY,
+                               inner, inner_len, out_buf, out_cap, out_len) == ESP_IKE_OK) {
+        (void)ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+    }
     esp_secure_zero(inner, sizeof(inner));
 }
 
