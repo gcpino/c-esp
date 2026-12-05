@@ -109,8 +109,8 @@ esp_ike_err_t esp_ike_initiate(esp_ike_ctx_t *ike, uint8_t *out_buf, size_t out_
     uint8_t pk[XW_KEM_MAX_PK_BYTES];
     uint8_t sa_body[64];
     uint8_t nat_src[20], nat_dst[20];
-    size_t sa_body_len, sa_pl_len, ke_pl_len, ni_pl_len, nat_pl_len, frag_pl_len, int_pl_len, pk_len, total, off;
-    int emit_frag, emit_int;
+    size_t sa_body_len, sa_pl_len, ke_pl_len, ni_pl_len, nat_pl_len, frag_pl_len, int_pl_len, sig_pl_len, pk_len, total, off;
+    int emit_frag, emit_int, emit_sig;
     esp_ike_err_t err;
 
     if (ike == NULL || out_buf == NULL || out_len == NULL) {
@@ -122,6 +122,7 @@ esp_ike_err_t esp_ike_initiate(esp_ike_ctx_t *ike, uint8_t *out_buf, size_t out_
 
     emit_frag   = (ike->max_frag_size >= ESP_IKE_MIN_FRAG_SIZE);
     emit_int    = (ike->addke1 != ESP_IKE_KEM_NONE);
+    emit_sig    = (ike->auth_method == ESP_IKE_AUTH_ED25519);
     pk_len      = ikev2_kem_pk_len(ike->kem);
     sa_body_len = ikev2_build_sa_ike_body(sa_body, 1u, ike->aead, ike->kem, ike->addke1);
     sa_pl_len   = IKE_PL_HDR_SIZE + sa_body_len;
@@ -130,7 +131,8 @@ esp_ike_err_t esp_ike_initiate(esp_ike_ctx_t *ike, uint8_t *out_buf, size_t out_
     nat_pl_len  = ike->enable_natt ? (2u * (IKE_PL_HDR_SIZE + 4u + 20u)) : 0u;
     frag_pl_len = emit_frag ? (IKE_PL_HDR_SIZE + 4u) : 0u;
     int_pl_len  = emit_int  ? (IKE_PL_HDR_SIZE + 4u) : 0u;
-    total       = ESP_IKE_HDR_SIZE + sa_pl_len + ke_pl_len + ni_pl_len + nat_pl_len + frag_pl_len + int_pl_len;
+    sig_pl_len  = emit_sig  ? (IKE_PL_HDR_SIZE + 4u + 2u) : 0u;
+    total       = ESP_IKE_HDR_SIZE + sa_pl_len + ke_pl_len + ni_pl_len + nat_pl_len + frag_pl_len + int_pl_len + sig_pl_len;
 
     if (out_cap < total + (ike->enable_natt ? ESP_IKE_NATT_MARKER_SIZE : 0u)) {
         return ESP_IKE_ERR_BUFFER_TOO_SMALL;
@@ -169,7 +171,8 @@ esp_ike_err_t esp_ike_initiate(esp_ike_ctx_t *ike, uint8_t *out_buf, size_t out_
     off += 4u + pk_len;
 
     off += ikev2_write_pl_hdr(out_buf + off,
-                        (ike->enable_natt || emit_frag || emit_int) ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                        (ike->enable_natt || emit_frag || emit_int || emit_sig)
+                            ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
                         (uint16_t)ni_pl_len);
     memcpy(out_buf + off, ike->nonce_i, ESP_IKE_NONCE_SIZE);
     off += ESP_IKE_NONCE_SIZE;
@@ -181,20 +184,31 @@ esp_ike_err_t esp_ike_initiate(esp_ike_ctx_t *ike, uint8_t *out_buf, size_t out_
                                     IKE_PROTO_NONE, NULL, 0u,
                                     (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP, nat_src, 20u);
         off += ikev2_write_notify_payload(out_buf + off,
-                                    (emit_frag || emit_int) ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                    (emit_frag || emit_int || emit_sig)
+                                        ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
                                     IKE_PROTO_NONE, NULL, 0u,
                                     (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP, nat_dst, 20u);
     }
     if (emit_frag) {
         off += ikev2_write_notify_payload(out_buf + off,
-                                   emit_int ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                   (emit_int || emit_sig)
+                                       ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
                                    IKE_PROTO_NONE, NULL, 0u,
                                    (uint16_t)ESP_IKE_NOTIFY_FRAGMENTATION_SUPPORTED, NULL, 0u);
     }
     if (emit_int) {
-        (void)ikev2_write_notify_payload(out_buf + off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+        off += ikev2_write_notify_payload(out_buf + off,
+                                   emit_sig ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
                                    IKE_PROTO_NONE, NULL, 0u,
                                    (uint16_t)ESP_IKE_NOTIFY_INTERMEDIATE_EXCH_SUPPORTED, NULL, 0u);
+    }
+    if (emit_sig) {
+        /* RFC 7427 §4 + RFC 8420 §2: Hash Algorithm Identity (5) for Ed25519 */
+        static const uint8_t SIG_HASH_IDENTITY[2] = { 0x00u, 0x05u };
+        (void)ikev2_write_notify_payload(out_buf + off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                   IKE_PROTO_NONE, NULL, 0u,
+                                   (uint16_t)ESP_IKE_NOTIFY_SIGNATURE_HASH_ALGORITHMS,
+                                   SIG_HASH_IDENTITY, sizeof(SIG_HASH_IDENTITY));
     }
 
     /* Transcript AUTH hash covers raw IKEv2 message WITHOUT the 4-byte Non-ESP marker */
@@ -432,10 +446,19 @@ static const uint8_t RFC7427_ED25519_PREFIX[8] = {
 static size_t ikev2_build_local_auth_data(const esp_ike_ctx_t *ike, int as_initiator,
                                           const uint8_t *id_body, size_t id_body_len,
                                           uint8_t *out_method, uint8_t out_data[72]) {
-    const uint8_t *int_auth = ike->intermediate_negotiated
-                                  ? (as_initiator ? ike->int_auth_i : ike->int_auth_r)
-                                  : NULL;
-    size_t int_auth_len = ike->intermediate_negotiated ? 32u : 0u;
+    uint8_t int_auth_blob[68];
+    const uint8_t *int_auth = NULL;
+    size_t int_auth_len = 0u;
+    size_t ret;
+
+    /* RFC 9242 §3.3.2: IntAuth = IntAuth_i1 (32B) | IntAuth_r1 (32B) | IKE_AUTH_MID (4B BE) */
+    if (ike->intermediate_negotiated) {
+        memcpy(int_auth_blob,       ike->int_auth_i, 32u);
+        memcpy(int_auth_blob + 32u, ike->int_auth_r, 32u);
+        ikev2_store_be32(int_auth_blob + 64u, 2u);
+        int_auth     = int_auth_blob;
+        int_auth_len = sizeof(int_auth_blob);
+    }
 
     if (ike->auth_method == ESP_IKE_AUTH_PSK) {
         *out_method = IKE_AUTH_METHOD_PSK;
@@ -443,7 +466,7 @@ static size_t ikev2_build_local_auth_data(const esp_ike_ctx_t *ike, int as_initi
                                as_initiator ? ike->nonce_r : ike->nonce_i,
                                as_initiator ? ike->sk_pi : ike->sk_pr,
                                id_body, id_body_len, int_auth, int_auth_len, out_data);
-        return 32u;
+        ret = 32u;
     } else {
         uint8_t mac_id[32];
         const uint8_t *parts[4];
@@ -465,60 +488,64 @@ static size_t ikev2_build_local_auth_data(const esp_ike_ctx_t *ike, int as_initi
                                  ike->local_ed25519_seed, ike->local_ed25519_pk,
                                  parts, lens, 4u);
         esp_secure_zero(mac_id, sizeof(mac_id));
-        return sizeof(RFC7427_ED25519_PREFIX) + 64u;
+        ret = sizeof(RFC7427_ED25519_PREFIX) + 64u;
     }
+    esp_secure_zero(int_auth_blob, sizeof(int_auth_blob));
+    return ret;
 }
 
 static int ikev2_verify_peer_auth_data(const esp_ike_ctx_t *ike, int peer_is_initiator,
                                        const uint8_t *id_body, size_t id_body_len,
                                        uint8_t peer_method,
                                        const uint8_t *peer_auth_data, size_t peer_auth_len) {
-    const uint8_t *int_auth = ike->intermediate_negotiated
-                                  ? (peer_is_initiator ? ike->int_auth_i : ike->int_auth_r)
-                                  : NULL;
-    size_t int_auth_len = ike->intermediate_negotiated ? 32u : 0u;
+    uint8_t int_auth_blob[68];
+    const uint8_t *int_auth = NULL;
+    size_t int_auth_len = 0u;
+    int ok = 0;
+
+    if (ike->intermediate_negotiated) {
+        memcpy(int_auth_blob,       ike->int_auth_i, 32u);
+        memcpy(int_auth_blob + 32u, ike->int_auth_r, 32u);
+        ikev2_store_be32(int_auth_blob + 64u, 2u);
+        int_auth     = int_auth_blob;
+        int_auth_len = sizeof(int_auth_blob);
+    }
 
     if (ike->auth_method == ESP_IKE_AUTH_PSK) {
         uint8_t expected[32];
-        int ok;
-        if (peer_method != IKE_AUTH_METHOD_PSK || peer_auth_len != 32u) {
-            return 0;
+        if (peer_method == IKE_AUTH_METHOD_PSK && peer_auth_len == 32u) {
+            ikev2_compute_psk_auth(peer_is_initiator ? &ike->auth_i_hmac : &ike->auth_r_hmac,
+                                   peer_is_initiator ? ike->nonce_r : ike->nonce_i,
+                                   peer_is_initiator ? ike->sk_pi : ike->sk_pr,
+                                   id_body, id_body_len, int_auth, int_auth_len, expected);
+            ok = esp_ct_memeq(peer_auth_data, expected, 32u);
+            esp_secure_zero(expected, sizeof(expected));
         }
-        ikev2_compute_psk_auth(peer_is_initiator ? &ike->auth_i_hmac : &ike->auth_r_hmac,
-                               peer_is_initiator ? ike->nonce_r : ike->nonce_i,
-                               peer_is_initiator ? ike->sk_pi : ike->sk_pr,
-                               id_body, id_body_len, int_auth, int_auth_len, expected);
-        ok = esp_ct_memeq(peer_auth_data, expected, 32u);
-        esp_secure_zero(expected, sizeof(expected));
-        return ok;
     } else {
         uint8_t mac_id[32];
         const uint8_t *parts[4];
         size_t lens[4];
-        int ok;
-        if (peer_method != IKE_AUTH_METHOD_DIGITAL_SIG ||
-            peer_auth_len != sizeof(RFC7427_ED25519_PREFIX) + 64u) {
-            return 0;
-        }
-        if (!esp_ct_memeq(peer_auth_data, RFC7427_ED25519_PREFIX, sizeof(RFC7427_ED25519_PREFIX))) {
-            return 0;
-        }
-        ikev2_prf_hmac_sha256(peer_is_initiator ? ike->sk_pi : ike->sk_pr, 32u,
-                              id_body, id_body_len, mac_id);
-        parts[0] = peer_is_initiator ? ike->init_msg_i     : ike->init_msg_r;
-        lens[0]  = peer_is_initiator ? ike->init_msg_i_len : ike->init_msg_r_len;
-        parts[1] = peer_is_initiator ? ike->nonce_r        : ike->nonce_i;
-        lens[1]  = ESP_IKE_NONCE_SIZE;
-        parts[2] = mac_id;
-        lens[2]  = 32u;
-        parts[3] = int_auth;
-        lens[3]  = int_auth_len;
+        if (peer_method == IKE_AUTH_METHOD_DIGITAL_SIG &&
+            peer_auth_len == sizeof(RFC7427_ED25519_PREFIX) + 64u &&
+            esp_ct_memeq(peer_auth_data, RFC7427_ED25519_PREFIX, sizeof(RFC7427_ED25519_PREFIX))) {
+            ikev2_prf_hmac_sha256(peer_is_initiator ? ike->sk_pi : ike->sk_pr, 32u,
+                                  id_body, id_body_len, mac_id);
+            parts[0] = peer_is_initiator ? ike->init_msg_i     : ike->init_msg_r;
+            lens[0]  = peer_is_initiator ? ike->init_msg_i_len : ike->init_msg_r_len;
+            parts[1] = peer_is_initiator ? ike->nonce_r        : ike->nonce_i;
+            lens[1]  = ESP_IKE_NONCE_SIZE;
+            parts[2] = mac_id;
+            lens[2]  = 32u;
+            parts[3] = int_auth;
+            lens[3]  = int_auth_len;
 
-        ok = ikev2_ed25519_verify_parts(peer_auth_data + sizeof(RFC7427_ED25519_PREFIX),
-                                        ike->peer_ed25519_pk, parts, lens, 4u);
-        esp_secure_zero(mac_id, sizeof(mac_id));
-        return ok;
+            ok = ikev2_ed25519_verify_parts(peer_auth_data + sizeof(RFC7427_ED25519_PREFIX),
+                                            ike->peer_ed25519_pk, parts, lens, 4u);
+            esp_secure_zero(mac_id, sizeof(mac_id));
+        }
     }
+    esp_secure_zero(int_auth_blob, sizeof(int_auth_blob));
+    return ok;
 }
 
 static esp_ike_err_t build_and_send_auth_req(esp_ike_ctx_t *ike, uint32_t auth_msg_id,
