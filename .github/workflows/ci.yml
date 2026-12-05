@@ -40,3 +40,197 @@ jobs:
           make fuzz
           ./build/fuzz_esp_decrypt -max_total_time=10
           ./build/fuzz_ikev2_recv -max_total_time=10
+
+  interop-strongswan5:
+    name: Gate 7 — Live Interop vs strongSwan 5.9 (NAT-T, AES-NI, ChaCha20, MOBIKE, Ed25519)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install strongSwan 5.9 (charon + swanctl)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y strongswan-swanctl strongswan-charon libstrongswan-extra-plugins libstrongswan-standard-plugins
+
+      - name: Build c-esp and interop_strongswan client
+        run: |
+          make all
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Ithird_party/c-xwing/include \
+              tests/interop_strongswan.c build/libcesp_ike.a build/libcesp.a -o build/interop_strongswan
+
+      - name: Configure strongSwan 5.9 (PSK + Ed25519 raw pubkey) & run live tests
+        run: |
+          python3 - <<'PY'
+          import base64, os
+          cli_pk = bytes([
+              0xd7,0x5a,0x98,0x01,0x82,0xb1,0x0a,0xb7,0xd5,0x4b,0xfe,0xd3,0xc9,0x64,0x07,0x3a,
+              0x0e,0xe1,0x72,0xf3,0xda,0xa6,0x23,0x25,0xaf,0x02,0x1a,0x68,0xf7,0x07,0x51,0x1a
+          ])
+          srv_seed = bytes([
+              0x4c,0xcd,0x08,0x9b,0x28,0xff,0x96,0xda,0x9d,0xb6,0xc3,0x46,0xec,0x11,0x4e,0x0f,
+              0x5b,0x8a,0x31,0x9f,0x35,0xab,0xa6,0x24,0xda,0x8c,0xf6,0xed,0x4f,0xb8,0xa6,0xfb
+          ])
+          spki_der = bytes.fromhex("302a300506032b6570032100") + cli_pk
+          pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + srv_seed
+          with open("/tmp/client.pub.pem", "w") as f:
+              f.write("-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(spki_der).decode() + "\n-----END PUBLIC KEY-----\n")
+          with open("/tmp/server.key.pem", "w") as f:
+              f.write("-----BEGIN PRIVATE KEY-----\n" + base64.b64encode(pkcs8_der).decode() + "\n-----END PRIVATE KEY-----\n")
+          PY
+          sudo mkdir -p /etc/swanctl/pubkey /etc/swanctl/pkcs8 /etc/swanctl/conf.d
+          sudo cp /tmp/client.pub.pem /etc/swanctl/pubkey/client.pem
+          sudo cp /tmp/server.key.pem /etc/swanctl/pkcs8/server.pem
+          sudo chmod 600 /etc/swanctl/pkcs8/server.pem
+          sudo tee /etc/swanctl/conf.d/cesp.conf >/dev/null <<'EOF'
+          connections {
+            cesp-psk {
+              version = 2
+              proposals = chacha20poly1305-prfsha256-curve25519,aes256gcm16-prfsha256-curve25519
+              fragmentation = yes
+              mobike = yes
+              local {
+                auth = psk
+                id = server.strongswan.test
+              }
+              remote {
+                auth = psk
+                id = client.c-esp.test
+              }
+              children {
+                net {
+                  local_ts = 0.0.0.0/0
+                  remote_ts = 0.0.0.0/0
+                  esp_proposals = chacha20poly1305-curve25519-esn,aes256gcm16-curve25519-esn,chacha20poly1305-esn,aes256gcm16-esn
+                  policies = no
+                }
+              }
+            }
+            cesp-ed25519 {
+              version = 2
+              proposals = chacha20poly1305-prfsha256-curve25519,aes256gcm16-prfsha256-curve25519
+              fragmentation = yes
+              mobike = yes
+              local {
+                auth = pubkey
+                id = server.strongswan.test
+              }
+              remote {
+                auth = pubkey
+                id = client-ed25519.c-esp.test
+                pubkeys = client.pem
+              }
+              children {
+                net {
+                  local_ts = 0.0.0.0/0
+                  remote_ts = 0.0.0.0/0
+                  esp_proposals = chacha20poly1305-curve25519-esn,aes256gcm16-curve25519-esn,chacha20poly1305-esn,aes256gcm16-esn
+                  policies = no
+                }
+              }
+            }
+          }
+          secrets {
+            ike-cesp {
+              id-1 = client.c-esp.test
+              id-2 = server.strongswan.test
+              secret = c-esp-strongswan-interop-2026
+            }
+          }
+          EOF
+          sudo /usr/lib/ipsec/charon --use-syslog >/tmp/charon5.log 2>&1 &
+          sleep 2
+          sudo swanctl --load-all
+          set +e
+          ./build/interop_strongswan --suite chacha
+          RC1=$?
+          ./build/interop_strongswan --suite aesgcm
+          RC2=$?
+          ./build/interop_strongswan --suite ed25519
+          RC3=$?
+          if [ $RC1 -ne 0 ] || [ $RC2 -ne 0 ] || [ $RC3 -ne 0 ]; then
+            echo "=== strongSwan 5.9 logs ==="
+            sudo journalctl -u strongswan* --no-pager -n 80 2>/dev/null || true
+            cat /tmp/charon5.log || true
+            exit 1
+          fi
+
+  interop-strongswan6-pq:
+    name: Gate 8 — Live PQ Interop vs strongSwan 6.0 (RFC 9370 ML-KEM-768 + RFC 7383)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build strongSwan 6.0.1 with native ML-KEM (RFC 9370)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential libssl-dev libgmp-dev pkg-config curl
+          curl -fsSL https://download.strongswan.org/strongswan-6.0.1.tar.bz2 -o /tmp/strongswan.tar.bz2
+          tar -xjf /tmp/strongswan.tar.bz2 -C /tmp
+          cd /tmp/strongswan-6.0.1
+          ./configure --prefix=/usr/local --sysconfdir=/etc \
+            --disable-defaults --enable-ikev2 --enable-swanctl --enable-vici \
+            --enable-socket-default --enable-nonce --enable-random \
+            --enable-sha2 --enable-sha1 --enable-hmac --enable-aes --enable-gcm \
+            --enable-chacha20poly1305 --enable-curve25519 --enable-ml \
+            --enable-openssl --enable-pubkey --enable-pem --enable-pkcs1 --enable-pkcs8 \
+            --enable-kernel-netlink --enable-charon --enable-kdf
+          make -j"$(nproc)"
+          sudo make install
+          sudo ldconfig
+
+      - name: Build c-esp and run live RFC 9370 ML-KEM-768 interop vs strongSwan 6.0.1
+        run: |
+          make all
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Ithird_party/c-xwing/include \
+              tests/interop_strongswan.c build/libcesp_ike.a build/libcesp.a -o build/interop_strongswan
+          sudo mkdir -p /etc/swanctl/conf.d
+          sudo tee /etc/swanctl/conf.d/cesp-pq.conf >/dev/null <<'EOF'
+          connections {
+            cesp-rfc9370 {
+              version = 2
+              proposals = aes256gcm16-prfsha256-curve25519-ke1_mlkem768
+              fragmentation = yes
+              mobike = yes
+              local {
+                auth = psk
+                id = server.strongswan.test
+              }
+              remote {
+                auth = psk
+                id = client.c-esp.test
+              }
+              children {
+                net {
+                  local_ts = 0.0.0.0/0
+                  remote_ts = 0.0.0.0/0
+                  esp_proposals = aes256gcm16-esn,aes256gcm16
+                  policies = no
+                }
+              }
+            }
+          }
+          secrets {
+            ike-cesp {
+              id-1 = client.c-esp.test
+              id-2 = server.strongswan.test
+              secret = c-esp-strongswan-interop-2026
+            }
+          }
+          EOF
+          sudo /usr/local/libexec/ipsec/charon >/tmp/charon6.log 2>&1 &
+          sleep 2
+          sudo /usr/local/sbin/swanctl --load-all
+          set +e
+          ./build/interop_strongswan --suite rfc9370
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "=== strongSwan 6.0.1 logs ==="
+            cat /tmp/charon6.log || true
+            exit 1
+          fi
