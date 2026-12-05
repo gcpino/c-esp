@@ -14,18 +14,19 @@ with `-std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla`.
 
 - **`libcesp.a` (ESP data plane):** in-place RFC 4303 framing in a caller-owned
   `esp_context_t` (`1,944 B`) plus optional `esp_spd_t` (`516 B`). Supports
-  constant-time **ChaCha20-Poly1305** (RFC 7634) and table-free **AES-256-GCM**
-  (RFC 4106), two-phase **RFC 6479 1024-bit** anti-replay with 64-bit ESN,
+  constant-time **ChaCha20-Poly1305** (RFC 7634), table-free **AES-256-GCM**
+  (RFC 4106), optional runtime-dispatched **AES-NI + PCLMULQDQ** (`2.35 cpb`),
+  two-phase **RFC 6479 1024-bit** anti-replay with 64-bit ESN,
   make-before-break SA rollover (`rx_sa_ring[4]`), and a 32-event binary trace
   ring.
 - **`libcesp_ike.a` (IKEv2 control plane):** Sans-IO RFC 7296 state machine
-  (`IKE_SA_INIT`, `IKE_AUTH` with PSK / `PRF_HMAC_SHA2_256`, `CREATE_CHILD_SA`
-  PFS rekey with `N(REKEY_SA)`, `INFORMATIONAL` delete, DPD, retransmissions,
-  TS narrowing into `esp_spd_t`, **RFC 3948 NAT-T** on UDP/4500, and
-  **RFC 7383 IKEv2 Message Fragmentation** (`SKF` payload 53, out-of-order
-  zero-alloc reassembly for PQ payloads over constrained MTUs). Uses
-  `third_party/c-xwing` for crypto-agile key exchange: **X-Wing**, standalone
-  **ML-KEM-768**, or **RFC 8031 X25519**.
+  (`IKE_SA_INIT`, **RFC 9370 `IKE_INTERMEDIATE` + `ADDKE1` ML-KEM-768** with
+  RFC 9242 `IntAuth`, `IKE_AUTH` with PSK or **RFC 7427 Ed25519** pinned keys,
+  `CREATE_CHILD_SA` PFS rekey with `N(REKEY_SA)`, `INFORMATIONAL` delete, DPD,
+  **RFC 4555 MOBIKE** roaming, RFC 7296 §2.1 retransmissions, TS narrowing into
+  `esp_spd_t`, **RFC 3948 NAT-T** on UDP/4500, and **RFC 7383 IKEv2 Message
+  Fragmentation** (`SKF` payload 53)). Uses `third_party/c-xwing` for
+  crypto-agile key exchange: **X-Wing**, **ML-KEM-768**, or **X25519**.
 
 ## Packet Layout (RFC 4303)
 
@@ -83,11 +84,11 @@ sigma = 384.0  |   88.64%   |   58.94%    |     6.45%
 End-to-end in-place throughput (`RDTSC`, encrypt + anti-replay + decrypt):
 
 ```text
-Payload | ChaCha20-Poly1305 (RFC 7634) | AES-256-GCM table-free (RFC 4106)
---------+------------------------------+----------------------------------
-   64 B |    1,661 cyc     25.95 cpb   |    243,922 cyc     3811.29 cpb
-  512 B |    5,268 cyc     10.29 cpb   |  1,020,266 cyc     1992.71 cpb
- 1400 B |    9,531 cyc      6.81 cpb   |  2,585,077 cyc     1846.48 cpb
+Payload | ChaCha20-Poly1305 (C11) | AES-256-GCM (AES-NI + PCLMUL) | AES-256-GCM (table-free C11)
+--------+-------------------------+-------------------------------+-----------------------------
+   64 B |      18.48 cpb          |          9.42 cpb             |       10,739.23 cpb
+  512 B |       7.48 cpb          |          2.89 cpb             |        6,420.81 cpb
+ 1400 B |       6.16 cpb          |          2.35 cpb             |        6,118.65 cpb
 ```
 
 Verification gates:
@@ -105,8 +106,8 @@ Verification gates:
 ## Layout
 
 - `include/esp/` — public headers (`esp.h`, `esp_types.h`, `esp_crypto.h`, `esp_replay.h`, `esp_spd.h`, `esp_trace.h`, `esp_ikev2.h`)
-- `src/` — ESP data plane (`esp_crypto.c`, `esp_crypto_aes_gcm.c`, `esp_replay.c`, `esp_packet.c`, `esp_session.c`, `esp_spd.c`, `esp_trace.c`)
-- `src/ike/` — modular IKEv2 control plane (`ikev2_internal.h`, `ikev2_crypto.c`, `ikev2_wire.c`, `esp_ikev2.c`)
+- `src/` — ESP data plane (`esp_crypto.c`, `esp_crypto_aes_gcm.c`, `esp_crypto_aes_ni.c`, `esp_endian.h`, `esp_replay.c`, `esp_packet.c`, `esp_session.c`, `esp_spd.c`, `esp_trace.c`)
+- `src/ike/` — modular IKEv2 control plane (`ikev2_internal.h`, `ikev2_crypto.c`, `ikev2_wire.c`, `ikev2_ed25519.c`, `esp_ikev2.c`)
 - `third_party/c-xwing/` — freestanding X-Wing / ML-KEM-768 / X25519 submodule
 - `tests/` — RFC vectors, replay/ESN, rekey FSM, SPD, IKEv2, `dudect`, `ctgrind`, channel simulator
 - `fuzz/` — `libFuzzer` harnesses (`fuzz_esp_decrypt.c`, `fuzz_ikev2_recv.c`)
