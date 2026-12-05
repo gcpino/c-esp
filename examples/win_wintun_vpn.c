@@ -447,6 +447,7 @@ int main(int argc, char **argv) {
     cfg.retransmit_base_ns   = 2000000000ULL;
     cfg.dpd_interval_ns      = 15000000000ULL;
     cfg.enable_natt          = 1u;
+    cfg.enable_mobike        = 1u;
     cfg.local_ip             = 0x7F000001u;
     cfg.local_port           = port;
     cfg.peer_ip              = 0x7F000001u;

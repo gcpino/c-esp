@@ -412,6 +412,7 @@ void ikev2_cache_tx_request(esp_ike_ctx_t *ike, const uint8_t *buf, size_t len, 
 void ikev2_clear_tx_pending(esp_ike_ctx_t *ike, uint64_t now_ns) {
     ike->awaiting_reply     = 0u;
     ike->dpd_pending        = 0u;
+    ike->mobike_pending     = 0u;
     ike->retransmit_count   = 0u;
     ike->next_retransmit_ns = 0u;
     ike->last_tx_len        = 0u;
@@ -924,6 +925,10 @@ void ikev2_parse_notify_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t bod
                proto == 0u && spi_size == 0u &&
                ike->max_frag_size >= ESP_IKE_MIN_FRAG_SIZE) {
         ike->frag_negotiated = 1u;
+    } else if (ntype == (uint16_t)ESP_IKE_NOTIFY_MOBIKE_SUPPORTED &&
+               proto == 0u && spi_size == 0u &&
+               ike->enable_mobike) {
+        ike->mobike_negotiated = 1u;
     }
 }
 

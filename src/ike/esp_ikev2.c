@@ -51,6 +51,7 @@ esp_ike_err_t esp_ike_init(esp_ike_ctx_t *ike, esp_context_t *esp, const esp_ike
     ike->max_retransmits           = (cfg->max_retransmits == 0u) ? ESP_IKE_DEFAULT_MAX_RETX : cfg->max_retransmits;
     ike->dpd_interval_ns           = cfg->dpd_interval_ns;
     ike->enable_natt               = cfg->enable_natt ? 1u : 0u;
+    ike->enable_mobike             = cfg->enable_mobike ? 1u : 0u;
     ike->max_frag_size             = cfg->max_frag_size;
     ike->local_ip                  = cfg->local_ip;
     ike->local_port                = (cfg->local_port == 0u && ike->enable_natt) ? 4500u : cfg->local_port;
@@ -514,10 +515,17 @@ static esp_ike_err_t handle_sa_init_resp(esp_ike_ctx_t *ike,
     memcpy(inner + inner_off, tsi_body, tsi_len);
     inner_off += tsi_len;
 
-    inner_off += ikev2_write_pl_hdr(inner + inner_off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+    inner_off += ikev2_write_pl_hdr(inner + inner_off,
+                              ike->enable_mobike ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
                               (uint16_t)(IKE_PL_HDR_SIZE + tsr_len));
     memcpy(inner + inner_off, tsr_body, tsr_len);
     inner_off += tsr_len;
+
+    if (ike->enable_mobike) {
+        inner_off += ikev2_write_notify_payload(inner + inner_off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                                IKE_PROTO_NONE, NULL, 0u,
+                                                (uint16_t)ESP_IKE_NOTIFY_MOBIKE_SUPPORTED, NULL, 0u);
+    }
 
     err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_AUTH, IKE_FLAG_INITIATOR,
                            1u, (uint8_t)ESP_IKE_PAYLOAD_IDI,
@@ -749,10 +757,17 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
     memcpy(inner + inner_off, tsi_body, tsi_len);
     inner_off += tsi_len;
 
-    inner_off += ikev2_write_pl_hdr(inner + inner_off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+    inner_off += ikev2_write_pl_hdr(inner + inner_off,
+                              ike->mobike_negotiated ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
                               (uint16_t)(IKE_PL_HDR_SIZE + tsr_len));
     memcpy(inner + inner_off, tsr_body, tsr_len);
     inner_off += tsr_len;
+
+    if (ike->mobike_negotiated) {
+        inner_off += ikev2_write_notify_payload(inner + inner_off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                                IKE_PROTO_NONE, NULL, 0u,
+                                                (uint16_t)ESP_IKE_NOTIFY_MOBIKE_SUPPORTED, NULL, 0u);
+    }
 
     err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_AUTH, IKE_FLAG_RESPONSE,
                            1u, (uint8_t)ESP_IKE_PAYLOAD_IDR,
@@ -1332,6 +1347,60 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
  * INFORMATIONAL: DPD Liveness (RFC 7296 §2.4) & Delete / Teardown
  * -------------------------------------------------------------------------- */
 
+esp_ike_err_t esp_ike_update_addresses(esp_ike_ctx_t *ike,
+                                       uint32_t new_local_ip, uint16_t new_local_port,
+                                       uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    uint8_t inner[96];
+    size_t inner_off = 0u;
+    uint8_t flags;
+    esp_ike_err_t err;
+
+    if (ike == NULL || out_buf == NULL || out_len == NULL) {
+        return ESP_IKE_ERR_INVALID_ARG;
+    }
+    if (ike->state != ESP_IKE_STATE_ESTABLISHED || !ike->mobike_negotiated || ike->awaiting_reply) {
+        return ESP_IKE_ERR_INVALID_STATE;
+    }
+
+    ike->local_ip   = new_local_ip;
+    ike->local_port = new_local_port;
+
+    inner_off += ikev2_write_notify_payload(inner + inner_off,
+                                            ike->enable_natt ? (uint8_t)ESP_IKE_PAYLOAD_NOTIFY : (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                            IKE_PROTO_NONE, NULL, 0u,
+                                            (uint16_t)ESP_IKE_NOTIFY_UPDATE_SA_ADDRESSES, NULL, 0u);
+    if (ike->enable_natt) {
+        uint8_t nat_src[20], nat_dst[20];
+        ikev2_compute_nat_detection_hash(ike->spi_i, ike->spi_r, ike->local_ip, ike->local_port, nat_src);
+        ikev2_compute_nat_detection_hash(ike->spi_i, ike->spi_r, ike->peer_ip,  ike->peer_port,  nat_dst);
+        inner_off += ikev2_write_notify_payload(inner + inner_off, (uint8_t)ESP_IKE_PAYLOAD_NOTIFY,
+                                                IKE_PROTO_NONE, NULL, 0u,
+                                                (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP, nat_src, 20u);
+        inner_off += ikev2_write_notify_payload(inner + inner_off, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                                IKE_PROTO_NONE, NULL, 0u,
+                                                (uint16_t)ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP, nat_dst, 20u);
+    }
+
+    flags = (ike->role == ESP_IKE_ROLE_INITIATOR) ? IKE_FLAG_INITIATOR : 0u;
+    err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_INFORMATIONAL, flags,
+                                 ike->next_tx_msg_id, (uint8_t)ESP_IKE_PAYLOAD_NOTIFY,
+                                 inner, inner_off, out_buf, out_cap, out_len);
+    esp_secure_zero(inner, sizeof(inner));
+    if (err != ESP_IKE_OK) {
+        return err;
+    }
+
+    err = ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+    if (err != ESP_IKE_OK) {
+        return err;
+    }
+
+    ike->mobike_pending = 1u;
+    ike->mobike_msg_id  = ike->next_tx_msg_id;
+    ikev2_cache_tx_request(ike, out_buf, *out_len, 0u);
+    return ESP_IKE_OK;
+}
+
 esp_ike_err_t esp_ike_close(esp_ike_ctx_t *ike,
                             uint8_t *out_buf, size_t out_cap, size_t *out_len) {
     uint8_t inner[16];
@@ -1383,14 +1452,21 @@ static esp_ike_err_t handle_informational(esp_ike_ctx_t *ike,
     esp_ike_err_t err;
 
     err = ikev2_open_sk_message(ike, in_buf, in_len, &pl_type, plain, sizeof(plain), &plain_len);
-    esp_secure_zero(plain, sizeof(plain));
     if (err != ESP_IKE_OK) {
+        esp_secure_zero(plain, sizeof(plain));
         return err;
     }
 
-    /* RFC 7296 §2.4 Dead Peer Detection: empty encrypted INFORMATIONAL */
+    /* RFC 7296 §2.4 Dead Peer Detection & RFC 4555 MOBIKE response: empty encrypted INFORMATIONAL */
     if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_NONE && plain_len == 0u) {
+        esp_secure_zero(plain, sizeof(plain));
         if (is_resp) {
+            if (ike->mobike_pending && msg_id == ike->mobike_msg_id) {
+                ikev2_clear_tx_pending(ike, now_ns);
+                ike->next_tx_msg_id += 1u;
+                *out_event = ESP_IKE_EVENT_MOBIKE_UPDATED;
+                return ESP_IKE_OK;
+            }
             if (!ike->dpd_pending || msg_id != ike->dpd_msg_id) {
                 return ESP_IKE_ERR_BAD_MSG_ID;
             }
@@ -1420,6 +1496,61 @@ static esp_ike_err_t handle_informational(esp_ike_ctx_t *ike,
         }
         return ESP_IKE_OK;
     }
+
+    /* RFC 4555 MOBIKE UPDATE_SA_ADDRESSES inbound request */
+    if (!is_resp && pl_type == (uint8_t)ESP_IKE_PAYLOAD_NOTIFY && ike->mobike_negotiated) {
+        size_t off = 0u;
+        int got_update_sa = 0;
+        while (pl_type != (uint8_t)ESP_IKE_PAYLOAD_NONE) {
+            uint8_t next_pl;
+            uint16_t pl_len;
+            if (off + IKE_PL_HDR_SIZE > plain_len) {
+                esp_secure_zero(plain, sizeof(plain));
+                return ESP_IKE_ERR_MALFORMED;
+            }
+            next_pl = plain[off];
+            pl_len  = ikev2_load_be16(plain + off + 2u);
+            if (pl_len < IKE_PL_HDR_SIZE || off + (size_t)pl_len > plain_len) {
+                esp_secure_zero(plain, sizeof(plain));
+                return ESP_IKE_ERR_MALFORMED;
+            }
+            if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_NOTIFY) {
+                ikev2_parse_notify_body(ike, plain + off + IKE_PL_HDR_SIZE,
+                                        (size_t)pl_len - IKE_PL_HDR_SIZE);
+                if (ike->last_notify_type == (uint16_t)ESP_IKE_NOTIFY_UPDATE_SA_ADDRESSES) {
+                    got_update_sa = 1;
+                }
+            }
+            off += (size_t)pl_len;
+            pl_type = next_pl;
+        }
+        esp_secure_zero(plain, sizeof(plain));
+        if (got_update_sa) {
+            if (out_buf != NULL && out_len != NULL) {
+                uint8_t flags = (uint8_t)(IKE_FLAG_RESPONSE |
+                                          ((ike->role == ESP_IKE_ROLE_INITIATOR) ? IKE_FLAG_INITIATOR : 0u));
+                err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_INFORMATIONAL, flags,
+                                             msg_id, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                             NULL, 0u, out_buf, out_cap, out_len);
+                if (err != ESP_IKE_OK) {
+                    return err;
+                }
+                err = ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+                if (err != ESP_IKE_OK) {
+                    return err;
+                }
+            }
+            ike->last_rx_ns = now_ns;
+            if (msg_id >= ike->next_rx_msg_id) {
+                ike->next_rx_msg_id = msg_id + 1u;
+            }
+            *out_event = ESP_IKE_EVENT_MOBIKE_UPDATED;
+            return ESP_IKE_OK;
+        }
+        return ESP_IKE_ERR_UNSUPPORTED;
+    }
+
+    esp_secure_zero(plain, sizeof(plain));
 
     if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_DELETE) {
         if (ike->esp != NULL) {

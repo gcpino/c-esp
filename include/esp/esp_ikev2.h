@@ -94,7 +94,9 @@ typedef enum {
     ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP      = 16388u,
     ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP = 16389u,
     ESP_IKE_NOTIFY_REKEY_SA                     = 16393u,
-    ESP_IKE_NOTIFY_FRAGMENTATION_SUPPORTED      = 16430u /**< RFC 7383 §2.4. */
+    ESP_IKE_NOTIFY_MOBIKE_SUPPORTED             = 16396u, /**< RFC 4555 §3.4. */
+    ESP_IKE_NOTIFY_UPDATE_SA_ADDRESSES          = 16400u, /**< RFC 4555 §3.5. */
+    ESP_IKE_NOTIFY_FRAGMENTATION_SUPPORTED      = 16430u  /**< RFC 7383 §2.4. */
 } esp_ike_notify_t;
 
 /** @brief Supported IANA AEAD Transform IDs for IKEv2 SK and Child ESP SAs. */
@@ -162,8 +164,9 @@ typedef enum {
     ESP_IKE_EVENT_DPD_SENT         = 5, /**< `esp_ike_poll()` emitted a DPD liveness probe. */
     ESP_IKE_EVENT_DPD_OK           = 6, /**< Peer answered our DPD probe; link confirmed live. */
     ESP_IKE_EVENT_PEER_DEAD        = 7, /**< Max retransmits exceeded; IKE & ESP contexts wiped. */
-    ESP_IKE_EVENT_NAT_KEEPALIVE    = 8, /**< 1-byte 0xFF RFC 3948 NAT keepalive sent or received. */
-    ESP_IKE_EVENT_FRAGMENT_RECV    = 9  /**< Authenticated RFC 7383 SKF stored; awaiting remaining fragments. */
+    ESP_IKE_EVENT_NAT_KEEPALIVE    = 8,  /**< 1-byte 0xFF RFC 3948 NAT keepalive sent or received. */
+    ESP_IKE_EVENT_FRAGMENT_RECV    = 9,  /**< Authenticated RFC 7383 SKF stored; awaiting remaining fragments. */
+    ESP_IKE_EVENT_MOBIKE_UPDATED   = 10  /**< RFC 4555 MOBIKE address update authenticated/confirmed. */
 } esp_ike_event_t;
 
 /**
@@ -212,6 +215,7 @@ typedef struct {
     uint16_t          peer_port;        /**< Peer UDP port (host order, e.g. 4500) for NAT_DETECTION. */
     uint64_t          nat_keepalive_interval_ns; /**< NAT keepalive interval (0 = 20s when enable_natt=1). */
     uint16_t          max_frag_size;    /**< RFC 7383 max UDP payload bytes (0 = disabled; >= 128 enables). */
+    uint8_t           enable_mobike;    /**< 1 to negotiate RFC 4555 MOBIKE roaming. */
     esp_ike_rng_fn    rng;              /**< CSPRNG callback. */
     void             *rng_ctx;          /**< Opaque context passed to `rng`. */
 } esp_ike_config_t;
@@ -291,6 +295,9 @@ typedef struct {
     uint8_t            awaiting_reply;
     uint8_t            dpd_pending;
     uint8_t            enable_natt;
+    uint8_t            enable_mobike;
+    uint8_t            mobike_negotiated;
+    uint8_t            mobike_pending;
     uint8_t            nat_detected_local;
     uint8_t            nat_detected_peer;
     uint32_t           local_ip;
@@ -298,6 +305,7 @@ typedef struct {
     uint32_t           peer_ip;
     uint16_t           peer_port;
     uint32_t           dpd_msg_id;
+    uint32_t           mobike_msg_id;
     uint8_t            last_tx_buf[ESP_IKE_MAX_MSG_SIZE];
     size_t             last_tx_len;
 
@@ -427,6 +435,13 @@ esp_ike_err_t esp_ike_poll(esp_ike_ctx_t *ike, uint64_t now_ns,
  */
 esp_ike_err_t esp_ike_rekey_child_sa(esp_ike_ctx_t *ike,
                                      uint8_t *out_buf, size_t out_cap, size_t *out_len);
+
+/**
+ * @brief Initiate an RFC 4555 MOBIKE `UPDATE_SA_ADDRESSES` exchange after local IP/port roaming.
+ */
+esp_ike_err_t esp_ike_update_addresses(esp_ike_ctx_t *ike,
+                                       uint32_t new_local_ip, uint16_t new_local_port,
+                                       uint8_t *out_buf, size_t out_cap, size_t *out_len);
 
 /**
  * @brief Initiate an authenticated `INFORMATIONAL` delete exchange to close the IKE SA and wipe keys.

@@ -974,6 +974,95 @@ static void test_rfc7383_fragmentation(void) {
     printf("[PASS] RFC 7383 IKEv2 Fragmentation (X-Wing 576B MTU + NAT-T + out-of-order + tamper reject)\n");
 }
 
+static void test_mobike_address_roaming(void) {
+    static const uint8_t psk[]  = "rfc4555-mobike-roaming-psk";
+    static const uint8_t id_a[] = "init.mobike.example";
+    static const uint8_t id_b[] = "resp.mobike.example";
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    esp_ike_config_t cfg_a, cfg_b;
+    det_rng_t rng_a = {0x5555111122223333ULL};
+    det_rng_t rng_b = {0x6666444455556666ULL};
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    uint64_t now_ns = 9000000000ULL;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "esp_a init");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "esp_b init");
+
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role               = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead               = ESP_IKE_AEAD_CHACHA20_POLY1305;
+    cfg_a.kem                = ESP_IKE_KEM_X25519;
+    cfg_a.psk                = psk;
+    cfg_a.psk_len            = sizeof(psk) - 1u;
+    cfg_a.local_id           = id_a;
+    cfg_a.local_id_len       = sizeof(id_a) - 1u;
+    cfg_a.peer_id            = id_b;
+    cfg_a.peer_id_len        = sizeof(id_b) - 1u;
+    cfg_a.enable_natt        = 1u;
+    cfg_a.enable_mobike      = 1u;
+    cfg_a.retransmit_base_ns = 1000000000ULL;
+    cfg_a.local_ip           = 0x0A000001u;
+    cfg_a.local_port         = 4500u;
+    cfg_a.peer_ip            = 0x0A000002u;
+    cfg_a.peer_port          = 4500u;
+    cfg_a.rng                = det_rng;
+    cfg_a.rng_ctx            = &rng_a;
+
+    cfg_b                    = cfg_a;
+    cfg_b.role               = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id           = id_b;
+    cfg_b.local_id_len       = sizeof(id_b) - 1u;
+    cfg_b.peer_id            = id_a;
+    cfg_b.peer_id_len        = sizeof(id_a) - 1u;
+    cfg_b.local_ip           = 0x0A000002u;
+    cfg_b.peer_ip            = 0x0A000001u;
+    cfg_b.rng_ctx            = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "mobike init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "mobike init b");
+
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "mobike sa_init");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "mobike r sa_init");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "mobike i auth");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_SA_ESTABLISHED && ike_b.mobike_negotiated == 1u, "mobike r negotiated");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_SA_ESTABLISHED && ike_a.mobike_negotiated == 1u, "mobike i negotiated");
+
+    /* Client roams to new IP/port and emits UPDATE_SA_ADDRESSES */
+    CHECK(esp_ike_update_addresses(&ike_a, 0xC0A80163u, 54321u, m1, sizeof(m1), &l1) == ESP_IKE_OK,
+          "mobike update_addresses");
+    CHECK(esp_ike_is_natt_ike(m1, l1) == 1 && ike_a.local_ip == 0xC0A80163u && ike_a.local_port == 54321u,
+          "mobike updated local ip/port + NAT-T marker");
+
+    /* Simulate dropped UPDATE_SA_ADDRESSES -> esp_ike_poll() retransmits */
+    {
+        uint64_t next_dl = 0u;
+        CHECK(esp_ike_poll(&ike_a, now_ns, &next_dl, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "arm retx");
+        now_ns += 1000000000ULL;
+        CHECK(esp_ike_poll(&ike_a, now_ns, &next_dl, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK &&
+              ev == ESP_IKE_EVENT_RETRANSMIT, "mobike retx");
+    }
+
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_MOBIKE_UPDATED && l2 > 0u, "mobike r updated");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_MOBIKE_UPDATED, "mobike i confirmed");
+
+    /* ESP data traffic continues seamlessly without rekeying */
+    assert_esp_roundtrip(&esp_a, &esp_b, "post-mobike-a2b", now_ns, NULL);
+    assert_esp_roundtrip(&esp_b, &esp_a, "post-mobike-b2a", now_ns, NULL);
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] RFC 4555 MOBIKE (MOBIKE_SUPPORTED + UPDATE_SA_ADDRESSES roaming + retransmit)\n");
+}
+
 int main(void) {
     run_handshake_suite(ESP_IKE_AEAD_CHACHA20_POLY1305, ESP_IKE_KEM_XWING,
                         "X-Wing + ChaCha20-Poly1305");
@@ -990,6 +1079,7 @@ int main(void) {
     test_ts_narrowing_and_spd_binding();
     test_natt_udp4500_keepalive_and_detection();
     test_rfc7383_fragmentation();
+    test_mobike_address_roaming();
     printf("ALL IKEV2 + X-WING TESTS PASSED\n");
     return 0;
 }
