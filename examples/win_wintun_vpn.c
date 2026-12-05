@@ -213,6 +213,67 @@ static void send_ike_and_fragments(SOCKET sock, const struct sockaddr_in *peer,
     }
 }
 
+/* Recompute IPv4 + TCP/UDP checksums after single-host --nat-loopback address rewrite. */
+static uint16_t inet_csum_fold(uint32_t sum)
+{
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum);
+}
+
+static uint32_t inet_csum_add(uint32_t sum, const uint8_t *buf, size_t len)
+{
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        sum += ((uint32_t)buf[i] << 8) | buf[i + 1];
+    }
+    if (len & 1u) {
+        sum += ((uint32_t)buf[len - 1] << 8);
+    }
+    return sum;
+}
+
+static void nat_rewrite_ipv4(uint8_t *pkt, size_t len, int inbound)
+{
+    if (len < 20u || (pkt[0] >> 4) != 4u) return;
+    size_t ihl = (size_t)(pkt[0] & 0x0Fu) * 4u;
+    if (ihl < 20u || ihl > len) return;
+
+    static const uint8_t ip_0_1[4] = { 10, 99, 0, 1 };
+    static const uint8_t ip_0_2[4] = { 10, 99, 0, 2 };
+    static const uint8_t ip_1_1[4] = { 10, 99, 1, 1 };
+    static const uint8_t ip_1_2[4] = { 10, 99, 1, 2 };
+
+    if (inbound) {
+        if (memcmp(pkt + 12, ip_0_2, 4) != 0 || memcmp(pkt + 16, ip_0_1, 4) != 0) return;
+        memcpy(pkt + 12, ip_1_1, 4);
+        memcpy(pkt + 16, ip_1_2, 4);
+    } else {
+        if (memcmp(pkt + 12, ip_1_2, 4) != 0 || memcmp(pkt + 16, ip_1_1, 4) != 0) return;
+        memcpy(pkt + 12, ip_0_1, 4);
+        memcpy(pkt + 16, ip_0_2, 4);
+    }
+
+    /* Recompute IPv4 header checksum */
+    pkt[10] = 0; pkt[11] = 0;
+    uint16_t ip_csum = inet_csum_fold(inet_csum_add(0u, pkt, ihl));
+    pkt[10] = (uint8_t)(ip_csum >> 8);
+    pkt[11] = (uint8_t)(ip_csum & 0xFFu);
+
+    /* Recompute TCP (6) or UDP (17) L4 checksum */
+    uint8_t proto = pkt[9];
+    size_t l4_len = len - ihl;
+    if ((proto == 6u && l4_len >= 20u) || (proto == 17u && l4_len >= 8u)) {
+        size_t csum_off = (proto == 6u) ? (ihl + 16u) : (ihl + 6u);
+        pkt[csum_off] = 0; pkt[csum_off + 1u] = 0;
+        uint32_t sum = inet_csum_add(0u, pkt + 12, 8u); /* src + dst IP */
+        sum += (uint32_t)proto + (uint32_t)l4_len;
+        sum = inet_csum_add(sum, pkt + ihl, l4_len);
+        uint16_t l4_csum = inet_csum_fold(sum);
+        if (proto == 17u && l4_csum == 0u) l4_csum = 0xFFFFu;
+        pkt[csum_off]      = (uint8_t)(l4_csum >> 8);
+        pkt[csum_off + 1u] = (uint8_t)(l4_csum & 0xFFu);
+    }
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage:\n"
@@ -230,6 +291,7 @@ int main(int argc, char **argv) {
     int echo_mode = 0;
     int sink_mode = 0;
     int bench_mode = 0;
+    int nat_loopback = 0;
     const char *server_ip = "0.0.0.0";
     const char *tun_ip    = NULL;
     const char *psk_str   = "c-esp-xwing-wintun-psk-2026";
@@ -254,7 +316,12 @@ int main(int argc, char **argv) {
         } else {
             port   = (uint16_t)atoi(argv[2]);
             tun_ip = argv[3];
-            if (argc >= 5) psk_str = argv[4];
+            if (argc >= 5 && strcmp(argv[4], "--nat-loopback") == 0) {
+                nat_loopback = 1;
+                bench_mode   = 1;
+            } else if (argc >= 5) {
+                psk_str = argv[4];
+            }
         }
     } else if (strcmp(argv[1], "client") == 0) {
         if (argc < 5) {
@@ -490,12 +557,15 @@ int main(int argc, char **argv) {
                             }
                         }
                     } else if (session != NULL) {
+                        if (nat_loopback) {
+                            nat_rewrite_ipv4(udp_buf + off, plen, 1);
+                        }
                         BYTE *out_pkt = g_wt.AllocateSendPacket(session, (DWORD)plen);
                         if (out_pkt != NULL) {
                             memcpy(out_pkt, udp_buf + off, plen);
                             g_wt.SendPacket(session, out_pkt);
                         }
-                        if (rx_pkts <= 5u || (rx_pkts % 25u) == 0u) {
+                        if (!bench_mode && (rx_pkts <= 5u || (rx_pkts % 25u) == 0u)) {
                             printf("[ESP]  rx #%llu (%zu B decrypted -> Wintun)\n",
                                    (unsigned long long)rx_pkts, plen);
                             fflush(stdout);
@@ -532,6 +602,9 @@ int main(int argc, char **argv) {
                     size_t flen = 0u;
                     esp_event_t tx_ev = ESP_EVENT_NONE;
                     memcpy(esp_frame + ESP_HDR_SIZE, pkt, (size_t)pkt_sz);
+                    if (nat_loopback) {
+                        nat_rewrite_ipv4(esp_frame + ESP_HDR_SIZE, (size_t)pkt_sz, 0);
+                    }
                     if (esp_encrypt_in_place(&esp_ctx, esp_frame, sizeof(esp_frame),
                                              ESP_HDR_SIZE, (size_t)pkt_sz, 4u, tnow,
                                              &flen, &tx_ev) == ESP_OK) {
