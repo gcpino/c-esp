@@ -1177,6 +1177,116 @@ static void test_rfc9370_ike_intermediate_mlkem768(void) {
     printf("[PASS] RFC 9370 IKE_INTERMEDIATE + ADDKE1 (X25519 + ML-KEM-768 IANA=36 + IntAuth + RFC 7383)\n");
 }
 
+static void test_ed25519_rfc7427_auth(void) {
+    /* 1. Official RFC 8032 §7.1 Test Vector 1 (empty message) */
+    static const uint8_t tv1_seed[32] = {
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60,
+        0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
+        0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60
+    };
+    static const uint8_t tv1_expected_pk[32] = {
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7,
+        0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+        0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25,
+        0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a
+    };
+    uint8_t derived_pk[32];
+    esp_ike_ed25519_derive_pk(tv1_seed, derived_pk);
+    CHECK(memcmp(derived_pk, tv1_expected_pk, 32u) == 0, "RFC 8032 §7.1 TV1 public key exact");
+
+    /* 2. Full IKEv2 handshake using RFC 7427 Ed25519 (AUTH_METHOD=14) + RFC 9370 X25519+ML-KEM-768 */
+    static const uint8_t seed_a[32] = {
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60,
+        0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
+        0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60
+    };
+    static const uint8_t seed_b[32] = {
+        0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda,
+        0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e, 0x0f,
+        0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24,
+        0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8, 0xa6, 0xfb
+    };
+    uint8_t pk_a[32], pk_b[32];
+    esp_ike_ed25519_derive_pk(seed_a, pk_a);
+    esp_ike_ed25519_derive_pk(seed_b, pk_b);
+
+    static const uint8_t id_a[] = "init.ed25519.example";
+    static const uint8_t id_b[] = "resp.ed25519.example";
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    esp_ike_config_t cfg_a, cfg_b;
+    det_rng_t rng_a = {0x7427111122223333ULL};
+    det_rng_t rng_b = {0x7427444455556666ULL};
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    uint64_t now_ns = 15000000000ULL;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "ed esp_a");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "ed esp_b");
+
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role               = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead               = ESP_IKE_AEAD_CHACHA20_POLY1305;
+    cfg_a.kem                = ESP_IKE_KEM_XWING;
+    cfg_a.auth_method        = ESP_IKE_AUTH_ED25519;
+    cfg_a.local_ed25519_seed = seed_a;
+    cfg_a.peer_ed25519_pk    = pk_b;
+    cfg_a.local_id           = id_a;
+    cfg_a.local_id_len       = sizeof(id_a) - 1u;
+    cfg_a.peer_id            = id_b;
+    cfg_a.peer_id_len        = sizeof(id_b) - 1u;
+    cfg_a.rng                = det_rng;
+    cfg_a.rng_ctx            = &rng_a;
+
+    cfg_b                    = cfg_a;
+    cfg_b.role               = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_ed25519_seed = seed_b;
+    cfg_b.peer_ed25519_pk    = pk_a;
+    cfg_b.local_id           = id_b;
+    cfg_b.local_id_len       = sizeof(id_b) - 1u;
+    cfg_b.peer_id            = id_a;
+    cfg_b.peer_id_len        = sizeof(id_a) - 1u;
+    cfg_b.rng_ctx            = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "ed init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "ed init b");
+
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "ed sa_init");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "ed r sa_init");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "ed i auth");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_SA_ESTABLISHED, "ed r verified Ed25519 AUTH_METHOD=14");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_SA_ESTABLISHED, "ed i verified Ed25519 AUTH_METHOD=14");
+
+    assert_esp_roundtrip(&esp_a, &esp_b, "ed25519-xwing-a2b", now_ns, NULL);
+    assert_esp_roundtrip(&esp_b, &esp_a, "ed25519-xwing-b2a", now_ns, NULL);
+
+    /* 3. Negative test: wrong pinned peer public key must fail with ESP_IKE_ERR_AUTH_FAILED */
+    {
+        uint8_t wrong_pk[32];
+        memcpy(wrong_pk, pk_a, 32u);
+        wrong_pk[0] ^= 0x01u;
+        cfg_b.peer_ed25519_pk = wrong_pk;
+        CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "ed bad init a");
+        CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "ed bad init b");
+        CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "ed bad sa_init");
+        CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "ed bad r sa_init");
+        CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "ed bad i auth");
+        CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_ERR_AUTH_FAILED,
+              "wrong pinned Ed25519 pubkey rejected");
+    }
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] RFC 7427 + RFC 8032 Ed25519 Digital Signature Auth (TV1 + X-Wing + pinned-key reject)\n");
+}
+
 int main(void) {
     run_handshake_suite(ESP_IKE_AEAD_CHACHA20_POLY1305, ESP_IKE_KEM_XWING,
                         "X-Wing + ChaCha20-Poly1305");
@@ -1195,6 +1305,7 @@ int main(void) {
     test_rfc7383_fragmentation();
     test_mobike_address_roaming();
     test_rfc9370_ike_intermediate_mlkem768();
+    test_ed25519_rfc7427_auth();
     printf("ALL IKEV2 + X-WING TESTS PASSED\n");
     return 0;
 }

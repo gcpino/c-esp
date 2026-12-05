@@ -22,7 +22,7 @@ XWING_INC     := -I$(XWING_DIR)/include
 XWING_CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -fno-common $(XWING_INC)
 XWING_SRCS    := $(XWING_DIR)/src/fips202.c $(XWING_DIR)/src/x25519.c $(XWING_DIR)/src/mlkem768.c $(XWING_DIR)/src/xwing.c
 XWING_OBJS    := $(patsubst $(XWING_DIR)/src/%.c,$(BUILD_DIR)/xwing_%.o,$(XWING_SRCS))
-IKE_SRCS      := src/ike/ikev2_crypto.c src/ike/ikev2_wire.c src/ike/esp_ikev2.c
+IKE_SRCS      := src/ike/ikev2_crypto.c src/ike/ikev2_wire.c src/ike/ikev2_ed25519.c src/ike/esp_ikev2.c
 IKE_OBJS      := $(patsubst src/ike/%.c,$(BUILD_DIR)/%.o,$(IKE_SRCS))
 
 SRCS      := $(sort $(wildcard src/*.c))

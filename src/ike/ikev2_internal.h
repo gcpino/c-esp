@@ -18,7 +18,8 @@
 #define IKE_PL_HDR_SIZE       4u
 #define IKE_SK_IV_SIZE        8u
 #define IKE_SK_ICV_SIZE       16u
-#define IKE_AUTH_METHOD_PSK   2u
+#define IKE_AUTH_METHOD_PSK         2u
+#define IKE_AUTH_METHOD_DIGITAL_SIG 14u
 
 #define IKE_PROTO_NONE        0u
 #define IKE_PROTO_IKE         1u
@@ -181,5 +182,10 @@ esp_ike_err_t ikev2_open_skf_fragment(esp_ike_ctx_t *ike,
                                       uint8_t exch, uint32_t msg_id,
                                       int *out_complete);
 void   ikev2_parse_notify_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t body_len);
+
+void ikev2_ed25519_sign_parts(uint8_t sig[64], const uint8_t seed[32], const uint8_t pk[32],
+                              const uint8_t *const *parts, const size_t *lens, size_t nparts);
+int  ikev2_ed25519_verify_parts(const uint8_t sig[64], const uint8_t pk[32],
+                                const uint8_t *const *parts, const size_t *lens, size_t nparts);
 
 #endif /* ESP_IKEV2_INTERNAL_H */

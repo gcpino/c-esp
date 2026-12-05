@@ -128,6 +128,12 @@ typedef enum {
     ESP_IKE_ROLE_RESPONDER = 1
 } esp_ike_role_t;
 
+/** @brief Peer authentication method for IKE_AUTH (RFC 7296 / RFC 7427). */
+typedef enum {
+    ESP_IKE_AUTH_PSK     = 0, /**< RFC 7296 §2.15 Shared Key MIC (AUTH_METHOD = 2). */
+    ESP_IKE_AUTH_ED25519 = 1  /**< RFC 7427 Digital Signature Ed25519 (AUTH_METHOD = 14, raw 32B pinned keys). */
+} esp_ike_auth_method_t;
+
 /** @brief Deterministic IKEv2 session state machine states. */
 typedef enum {
     ESP_IKE_STATE_UNINITIALIZED = 0,
@@ -201,8 +207,11 @@ typedef struct {
     esp_ike_kem_t     kem;              /**< Primary KEM / DH group (X25519, ML-KEM-768, or X-Wing). */
     esp_ike_kem_t     addke1;           /**< Optional RFC 9370 ADDKE1 KEM (e.g. ESP_IKE_KEM_MLKEM768_IANA). */
     esp_ike_id_type_t id_type;          /**< Identity type (0 defaults to ESP_IKE_ID_FQDN). */
-    const uint8_t    *psk;              /**< Pre-shared authentication key bytes. */
+    esp_ike_auth_method_t auth_method;  /**< 0 = PSK (default), 1 = RFC 7427 Ed25519 raw public key. */
+    const uint8_t    *psk;              /**< Pre-shared authentication key bytes (required for PSK). */
     size_t            psk_len;          /**< PSK length (1..ESP_IKE_MAX_PSK_SIZE). */
+    const uint8_t    *local_ed25519_seed; /**< 32-byte RFC 8032 private seed (required for ED25519). */
+    const uint8_t    *peer_ed25519_pk;    /**< 32-byte pinned peer public key (required for ED25519). */
     const uint8_t    *local_id;         /**< Local identity bytes. */
     size_t            local_id_len;     /**< Local identity length (1..ESP_IKE_MAX_ID_SIZE). */
     const uint8_t    *peer_id;          /**< Expected peer identity bytes. */
@@ -262,6 +271,7 @@ typedef struct {
     uint8_t            int_auth_i[32];  /**< RFC 9242 §3.3.2 IntAuth for Initiator's IKE_INTERMEDIATE. */
     uint8_t            int_auth_r[32];  /**< RFC 9242 §3.3.2 IntAuth for Responder's IKE_INTERMEDIATE. */
     esp_ike_id_type_t  id_type;
+    esp_ike_auth_method_t auth_method;
 
     /* IKE SA identifiers and sequence tracking */
     uint64_t           spi_i;
@@ -282,6 +292,9 @@ typedef struct {
     /* Authentication & traffic selector policy + negotiated narrowed TS */
     uint8_t            psk[ESP_IKE_MAX_PSK_SIZE];
     size_t             psk_len;
+    uint8_t            local_ed25519_seed[32];
+    uint8_t            local_ed25519_pk[32];
+    uint8_t            peer_ed25519_pk[32];
     uint8_t            local_id[ESP_IKE_MAX_ID_SIZE];
     size_t             local_id_len;
     uint8_t            peer_id[ESP_IKE_MAX_ID_SIZE];
@@ -341,6 +354,10 @@ typedef struct {
     size_t             kem_sk_len;
     esp_ike_hmac_ctx_t auth_i_hmac;     /**< Running HMAC-SHA256 over Initiator's IKE_SA_INIT. */
     esp_ike_hmac_ctx_t auth_r_hmac;     /**< Running HMAC-SHA256 over Responder's IKE_SA_INIT. */
+    uint8_t            init_msg_i[ESP_IKE_MAX_MSG_SIZE]; /**< Saved raw IKE_SA_INIT req for Ed25519. */
+    size_t             init_msg_i_len;
+    uint8_t            init_msg_r[ESP_IKE_MAX_MSG_SIZE]; /**< Saved raw IKE_SA_INIT resp for Ed25519. */
+    size_t             init_msg_r_len;
 
     /* Derived IKE SA key material (RFC 7296 §2.14 / RFC 5282 §5.1) */
     uint8_t            sk_d[32];        /**< Key derivation key for Child SAs. */
@@ -382,6 +399,11 @@ typedef struct {
     /* Counters for observability */
     uint32_t           rekey_count;
 } esp_ike_ctx_t;
+
+/**
+ * @brief Derive the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
+ */
+void esp_ike_ed25519_derive_pk(const uint8_t seed[32], uint8_t out_pk[32]);
 
 /**
  * @brief Demux helper for a shared RFC 3948 UDP/4500 socket.

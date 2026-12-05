@@ -16,6 +16,7 @@ set(CESP_SRCS
 set(CESP_IKE_SRCS
     src/ike/ikev2_crypto.c
     src/ike/ikev2_wire.c
+    src/ike/ikev2_ed25519.c
     src/ike/esp_ikev2.c
 )
 
