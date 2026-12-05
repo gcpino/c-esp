@@ -433,20 +433,29 @@ void ikev2_update_ike_keys_intermediate(esp_ike_ctx_t *ike, const uint8_t shared
     esp_secure_zero(keymat, sizeof(keymat));
 }
 
-/* RFC 9242 §3.3.2: IntAuth = prf(SK_p, IKE_HDR(unfragmented) | decrypted_inner_payloads) */
+/* RFC 9242 §3.3.2:
+ *   IntAuth_*A = IKE_HDR(Next=SK, AdjustedLen=28+4+inner_len) ||
+ *                SK_HDR(Next=inner_first_pl, AdjustedPlLen=4+inner_len)
+ *   IntAuth_*P = decrypted inner payloads (excluding IV, padding, pad_len, ICV)
+ *   IntAuth    = prf(SK_p, IntAuth_*A | IntAuth_*P)
+ */
 void ikev2_compute_int_auth(const uint8_t sk_p[32],
                             uint64_t spi_i, uint64_t spi_r, uint8_t flags,
+                            uint8_t inner_first_pl,
                             const uint8_t *inner_plain, size_t inner_len,
                             uint8_t out_int_auth[32]) {
     uint8_t hdr[ESP_IKE_HDR_SIZE];
-    uint32_t total = (uint32_t)(ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE +
-                                IKE_SK_IV_SIZE + inner_len + 1u + IKE_SK_ICV_SIZE);
+    uint8_t sk_hdr[IKE_PL_HDR_SIZE];
+    uint32_t adj_total = (uint32_t)(ESP_IKE_HDR_SIZE + IKE_PL_HDR_SIZE + inner_len);
+    uint16_t adj_pl    = (uint16_t)(IKE_PL_HDR_SIZE + inner_len);
     esp_ike_hmac_ctx_t h;
 
     ikev2_write_ike_hdr(hdr, spi_i, spi_r, (uint8_t)ESP_IKE_PAYLOAD_SK,
-                        (uint8_t)ESP_IKE_EXCH_INTERMEDIATE, flags, 1u, total);
+                        (uint8_t)ESP_IKE_EXCH_INTERMEDIATE, flags, 1u, adj_total);
+    ikev2_write_pl_hdr(sk_hdr, inner_first_pl, adj_pl);
     ikev2_hmac_sha256_init(&h, sk_p, 32u);
     ikev2_hmac_sha256_update(&h, hdr, sizeof(hdr));
+    ikev2_hmac_sha256_update(&h, sk_hdr, sizeof(sk_hdr));
     ikev2_hmac_sha256_update(&h, inner_plain, inner_len);
     ikev2_hmac_sha256_final(&h, out_int_auth);
     esp_secure_zero(&h, sizeof(h));

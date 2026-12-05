@@ -640,6 +640,7 @@ static esp_ike_err_t send_intermediate_req(esp_ike_ctx_t *ike, uint64_t now_ns,
     inner_off += 4u + pk_len;
 
     ikev2_compute_int_auth(ike->sk_pi, ike->spi_i, ike->spi_r, IKE_FLAG_INITIATOR,
+                           (uint8_t)ESP_IKE_PAYLOAD_KE,
                            inner, inner_off, ike->int_auth_i);
 
     ikev2_clear_tx_pending(ike, now_ns);
@@ -690,7 +691,7 @@ static esp_ike_err_t handle_intermediate_req(esp_ike_ctx_t *ike,
 
     /* RFC 9242 §3.3.2: record IntAuth_i under SK_pi(0) over plaintext KE payload */
     ikev2_compute_int_auth(ike->sk_pi, ike->spi_i, ike->spi_r, IKE_FLAG_INITIATOR,
-                           plain, plain_len, ike->int_auth_i);
+                           pl_type, plain, plain_len, ike->int_auth_i);
 
     while (pl_type != (uint8_t)ESP_IKE_PAYLOAD_NONE) {
         uint8_t next_pl, pl_flags;
@@ -750,6 +751,7 @@ static esp_ike_err_t handle_intermediate_req(esp_ike_ctx_t *ike,
     inner_off += 4u + ct_len;
 
     ikev2_compute_int_auth(ike->sk_pr, ike->spi_i, ike->spi_r, IKE_FLAG_RESPONSE,
+                           (uint8_t)ESP_IKE_PAYLOAD_KE,
                            plain, inner_off, ike->int_auth_r);
 
     err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_INTERMEDIATE, IKE_FLAG_RESPONSE,
@@ -808,7 +810,7 @@ static esp_ike_err_t handle_intermediate_resp(esp_ike_ctx_t *ike,
     }
 
     ikev2_compute_int_auth(ike->sk_pr, ike->spi_i, ike->spi_r, IKE_FLAG_RESPONSE,
-                           plain, plain_len, ike->int_auth_r);
+                           pl_type, plain, plain_len, ike->int_auth_r);
 
     while (pl_type != (uint8_t)ESP_IKE_PAYLOAD_NONE) {
         uint8_t next_pl, pl_flags;
@@ -1868,7 +1870,7 @@ static esp_ike_err_t handle_informational(esp_ike_ctx_t *ike,
                                           int is_resp, uint32_t msg_id, uint64_t now_ns,
                                           uint8_t *out_buf, size_t out_cap, size_t *out_len,
                                           esp_ike_event_t *out_event) {
-    uint8_t plain[128];
+    uint8_t plain[256];
     size_t plain_len = 0u;
     uint8_t pl_type = 0u;
     esp_ike_err_t err;
@@ -1879,16 +1881,45 @@ static esp_ike_err_t handle_informational(esp_ike_ctx_t *ike,
         return err;
     }
 
-    /* RFC 7296 §2.4 Dead Peer Detection & RFC 4555 MOBIKE response: empty encrypted INFORMATIONAL */
+    /* RFC 4555 §3.5 MOBIKE UPDATE_SA_ADDRESSES response (empty or with NAT_DETECTION_* status notifies) */
+    if (is_resp && ike->mobike_pending && msg_id == ike->mobike_msg_id) {
+        size_t off = 0u;
+        uint8_t cur = pl_type;
+        while (cur != (uint8_t)ESP_IKE_PAYLOAD_NONE) {
+            uint8_t next_pl;
+            uint16_t pl_len;
+            if (off + IKE_PL_HDR_SIZE > plain_len) {
+                esp_secure_zero(plain, sizeof(plain));
+                return ESP_IKE_ERR_MALFORMED;
+            }
+            next_pl = plain[off];
+            pl_len  = ikev2_load_be16(plain + off + 2u);
+            if (pl_len < IKE_PL_HDR_SIZE || off + (size_t)pl_len > plain_len) {
+                esp_secure_zero(plain, sizeof(plain));
+                return ESP_IKE_ERR_MALFORMED;
+            }
+            if (cur == (uint8_t)ESP_IKE_PAYLOAD_NOTIFY) {
+                ikev2_parse_notify_body(ike, plain + off + IKE_PL_HDR_SIZE,
+                                        (size_t)pl_len - IKE_PL_HDR_SIZE);
+                if (ike->last_notify_type < 16384u) {
+                    esp_secure_zero(plain, sizeof(plain));
+                    return ESP_IKE_ERR_UNSUPPORTED;
+                }
+            }
+            off += (size_t)pl_len;
+            cur = next_pl;
+        }
+        esp_secure_zero(plain, sizeof(plain));
+        ikev2_clear_tx_pending(ike, now_ns);
+        ike->next_tx_msg_id += 1u;
+        *out_event = ESP_IKE_EVENT_MOBIKE_UPDATED;
+        return ESP_IKE_OK;
+    }
+
+    /* RFC 7296 §2.4 Dead Peer Detection: empty encrypted INFORMATIONAL */
     if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_NONE && plain_len == 0u) {
         esp_secure_zero(plain, sizeof(plain));
         if (is_resp) {
-            if (ike->mobike_pending && msg_id == ike->mobike_msg_id) {
-                ikev2_clear_tx_pending(ike, now_ns);
-                ike->next_tx_msg_id += 1u;
-                *out_event = ESP_IKE_EVENT_MOBIKE_UPDATED;
-                return ESP_IKE_OK;
-            }
             if (!ike->dpd_pending || msg_id != ike->dpd_msg_id) {
                 return ESP_IKE_ERR_BAD_MSG_ID;
             }

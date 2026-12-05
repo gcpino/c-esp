@@ -107,6 +107,7 @@ void ikev2_derive_ike_keys(esp_ike_ctx_t *ike, const uint8_t shared_secret[32]);
 void ikev2_update_ike_keys_intermediate(esp_ike_ctx_t *ike, const uint8_t shared_secret[32]);
 void ikev2_compute_int_auth(const uint8_t sk_p[32],
                             uint64_t spi_i, uint64_t spi_r, uint8_t flags,
+                            uint8_t inner_first_pl,
                             const uint8_t *inner_plain, size_t inner_len,
                             uint8_t out_int_auth[32]);
 esp_ike_err_t ikev2_install_child_sas(esp_ike_ctx_t *ike,
