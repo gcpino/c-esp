@@ -286,6 +286,7 @@ int main(int argc, char **argv) {
     WINTUN_SESSION_HANDLE session = NULL;
     HANDLE tun_ev = NULL;
     uint64_t tx_pkts = 0u, rx_pkts = 0u;
+    uint64_t replay_drops = 0u, auth_drops = 0u;
 
     if (!echo_mode && !sink_mode) {
         if (wintun_load() != 0) {
@@ -465,8 +466,9 @@ int main(int argc, char **argv) {
                 size_t off = 0u, plen = 0u;
                 uint8_t nh = 0u;
                 esp_event_t eev = ESP_EVENT_NONE;
-                if (esp_decrypt_in_place(&esp_ctx, udp_buf, (size_t)n, tnow,
-                                         &off, &plen, &nh, &eev) == ESP_OK && nh == 4u) {
+                esp_err_t derr = esp_decrypt_in_place(&esp_ctx, udp_buf, (size_t)n, tnow,
+                                                      &off, &plen, &nh, &eev);
+                if (derr == ESP_OK && nh == 4u) {
                     rx_pkts++;
                     rx_bytes += (uint64_t)plen;
                     if (sink_mode) {
@@ -498,6 +500,20 @@ int main(int argc, char **argv) {
                                    (unsigned long long)rx_pkts, plen);
                             fflush(stdout);
                         }
+                    }
+                } else if (derr == ESP_ERR_REPLAY) {
+                    replay_drops++;
+                    if (!sink_mode) {
+                        printf("[SEC]  REJECTED replay packet (total_replays=%llu)\n",
+                               (unsigned long long)replay_drops);
+                        fflush(stdout);
+                    }
+                } else if (derr == ESP_ERR_AUTH_FAILED || derr == ESP_ERR_BAD_PADDING) {
+                    auth_drops++;
+                    if (!sink_mode) {
+                        printf("[SEC]  REJECTED tampered packet err=%d (total_auth_fail=%llu)\n",
+                               (int)derr, (unsigned long long)auth_drops);
+                        fflush(stdout);
                     }
                 }
             }

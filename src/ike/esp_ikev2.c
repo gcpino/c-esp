@@ -1558,6 +1558,56 @@ esp_ike_err_t esp_ike_poll(esp_ike_ctx_t *ike, uint64_t now_ns,
 }
 
 /* --------------------------------------------------------------------------
+ * RFC 7296 §2.1 Responder Last-Response Cache (Retransmit on Lost Reply)
+ * -------------------------------------------------------------------------- */
+
+static void ikev2_cache_tx_response(esp_ike_ctx_t *ike, uint8_t exch, uint32_t msg_id,
+                                    const uint8_t *buf, size_t len, uint8_t fragmented) {
+    ike->last_resp_valid      = 0u;
+    ike->last_resp_fragmented = 0u;
+    ike->last_resp_len        = 0u;
+    if (fragmented) {
+        ike->last_resp_valid      = 1u;
+        ike->last_resp_exch       = exch;
+        ike->last_resp_msg_id     = msg_id;
+        ike->last_resp_fragmented = 1u;
+    } else if (buf != NULL && len > 0u && len <= sizeof(ike->last_resp_buf)) {
+        memcpy(ike->last_resp_buf, buf, len);
+        ike->last_resp_valid  = 1u;
+        ike->last_resp_exch   = exch;
+        ike->last_resp_msg_id = msg_id;
+        ike->last_resp_len    = len;
+    }
+}
+
+static esp_ike_err_t ikev2_replay_cached_response(esp_ike_ctx_t *ike,
+                                                  const uint8_t *in_buf, size_t in_len,
+                                                  int verify_sk,
+                                                  uint8_t *out_buf, size_t out_cap,
+                                                  size_t *out_len) {
+    if (verify_sk) {
+        uint8_t dummy_pl = 0u;
+        size_t dummy_len = 0u;
+        esp_ike_err_t verr = ikev2_open_sk_message(ike, in_buf, in_len, &dummy_pl,
+                                                   ike->scratch, sizeof(ike->scratch), &dummy_len);
+        esp_secure_zero(ike->scratch, dummy_len);
+        if (verr != ESP_IKE_OK) {
+            return verr;
+        }
+    }
+    if (ike->last_resp_fragmented && ike->tx_frag_total > 1u &&
+        ike->tx_frag_msg_id == ike->last_resp_msg_id) {
+        return ikev2_retransmit_frag1(ike, out_buf, out_cap, out_len);
+    }
+    if (out_buf == NULL || out_cap < ike->last_resp_len) {
+        return ESP_IKE_ERR_BUFFER_TOO_SMALL;
+    }
+    memcpy(out_buf, ike->last_resp_buf, ike->last_resp_len);
+    *out_len = ike->last_resp_len;
+    return ESP_IKE_OK;
+}
+
+/* --------------------------------------------------------------------------
  * Top-Level Inbound Dispatch
  * -------------------------------------------------------------------------- */
 
@@ -1611,7 +1661,20 @@ esp_ike_err_t esp_ike_recv(esp_ike_ctx_t *ike,
             return ESP_IKE_ERR_BAD_MSG_ID;
         }
         if (!is_resp && ike->role == ESP_IKE_ROLE_RESPONDER && ike->state == ESP_IKE_STATE_IDLE) {
-            return handle_sa_init_req(ike, in_buf, in_len, now_ns, out_buf, out_cap, out_len);
+            esp_ike_err_t rerr = handle_sa_init_req(ike, in_buf, in_len, now_ns, out_buf, out_cap, out_len);
+            if (rerr == ESP_IKE_OK && *out_len > 0u) {
+                ikev2_cache_tx_response(ike, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u, out_buf, *out_len, 0u);
+            }
+            return rerr;
+        }
+        if (!is_resp && ike->role == ESP_IKE_ROLE_RESPONDER &&
+            ike->state == ESP_IKE_STATE_INIT_DONE &&
+            ike->last_resp_valid &&
+            ike->last_resp_exch == (uint8_t)ESP_IKE_EXCH_SA_INIT &&
+            ike->last_resp_msg_id == 0u &&
+            ikev2_load_be64(in_buf) == ike->spi_i) {
+            ike->last_rx_ns = now_ns;
+            return ikev2_replay_cached_response(ike, in_buf, in_len, 0, out_buf, out_cap, out_len);
         }
         if (is_resp && ike->role == ESP_IKE_ROLE_INITIATOR && ike->state == ESP_IKE_STATE_INIT_SENT) {
             return handle_sa_init_resp(ike, in_buf, in_len, now_ns, out_buf, out_cap, out_len);
@@ -1646,7 +1709,20 @@ esp_ike_err_t esp_ike_recv(esp_ike_ctx_t *ike,
             return ESP_IKE_ERR_BAD_MSG_ID;
         }
         if (!is_resp && ike->role == ESP_IKE_ROLE_RESPONDER && ike->state == ESP_IKE_STATE_INIT_DONE) {
-            return handle_auth_req(ike, in_buf, in_len, now_ns, out_buf, out_cap, out_len, out_event);
+            esp_ike_err_t rerr = handle_auth_req(ike, in_buf, in_len, now_ns, out_buf, out_cap, out_len, out_event);
+            if (rerr == ESP_IKE_OK && *out_len > 0u) {
+                uint8_t is_frag = (ike->tx_frag_total > 1u && ike->tx_frag_msg_id == 1u) ? 1u : 0u;
+                ikev2_cache_tx_response(ike, (uint8_t)ESP_IKE_EXCH_AUTH, 1u, out_buf, *out_len, is_frag);
+            }
+            return rerr;
+        }
+        if (!is_resp && ike->role == ESP_IKE_ROLE_RESPONDER &&
+            ike->state == ESP_IKE_STATE_ESTABLISHED &&
+            ike->last_resp_valid &&
+            ike->last_resp_exch == (uint8_t)ESP_IKE_EXCH_AUTH &&
+            ike->last_resp_msg_id == 1u) {
+            ike->last_rx_ns = now_ns;
+            return ikev2_replay_cached_response(ike, in_buf, in_len, 1, out_buf, out_cap, out_len);
         }
         if (is_resp && ike->role == ESP_IKE_ROLE_INITIATOR && ike->state == ESP_IKE_STATE_AUTH_SENT) {
             return handle_auth_resp(ike, in_buf, in_len, now_ns, out_event);
@@ -1656,11 +1732,25 @@ esp_ike_err_t esp_ike_recv(esp_ike_ctx_t *ike,
 
     if (exch == (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA) {
         if (!is_resp && ike->state == ESP_IKE_STATE_ESTABLISHED) {
+            if (ike->last_resp_valid &&
+                ike->last_resp_exch == (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA &&
+                msg_id == ike->last_resp_msg_id) {
+                ike->last_rx_ns = now_ns;
+                return ikev2_replay_cached_response(ike, in_buf, in_len, 1, out_buf, out_cap, out_len);
+            }
             if (msg_id < ike->next_rx_msg_id) {
                 return ESP_IKE_ERR_BAD_MSG_ID;
             }
-            return handle_create_child_req(ike, in_buf, in_len, msg_id, now_ns,
-                                           out_buf, out_cap, out_len, out_event);
+            {
+                esp_ike_err_t rerr = handle_create_child_req(ike, in_buf, in_len, msg_id, now_ns,
+                                                             out_buf, out_cap, out_len, out_event);
+                if (rerr == ESP_IKE_OK && *out_len > 0u) {
+                    uint8_t is_frag = (ike->tx_frag_total > 1u && ike->tx_frag_msg_id == msg_id) ? 1u : 0u;
+                    ikev2_cache_tx_response(ike, (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA, msg_id,
+                                            out_buf, *out_len, is_frag);
+                }
+                return rerr;
+            }
         }
         if (is_resp && ike->state == ESP_IKE_STATE_REKEY_SENT) {
             if (msg_id != ike->next_tx_msg_id) {

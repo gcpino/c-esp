@@ -301,6 +301,14 @@ typedef struct {
     uint8_t            last_tx_buf[ESP_IKE_MAX_MSG_SIZE];
     size_t             last_tx_len;
 
+    /* RFC 7296 §2.1 Responder last-response cache (retransmit on lost reply) */
+    uint8_t            last_resp_valid;
+    uint8_t            last_resp_exch;
+    uint8_t            last_resp_fragmented;
+    uint32_t           last_resp_msg_id;
+    size_t             last_resp_len;
+    uint8_t            last_resp_buf[ESP_IKE_MAX_MSG_SIZE];
+
     /* Caller-injected RNG */
     esp_ike_rng_fn     rng;
     void              *rng_ctx;

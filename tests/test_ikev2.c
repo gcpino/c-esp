@@ -224,9 +224,11 @@ static void test_auto_rekey_and_overlap(void) {
     CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rekey resp");
     CHECK(ev == ESP_IKE_EVENT_CHILD_SA_REKEYED, "responder child SA rekeyed");
 
-    /* Stale replay of CREATE_CHILD_SA must be rejected */
-    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m3, sizeof(m3), &l3, &ev) == ESP_IKE_ERR_BAD_MSG_ID,
-          "replayed CREATE_CHILD_SA rejected");
+    /* RFC 7296 §2.1: retransmission of last CREATE_CHILD_SA replays cached response without re-rekeying */
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m3, sizeof(m3), &l3, &ev) == ESP_IKE_OK,
+          "retransmitted CREATE_CHILD_SA replays cached response");
+    CHECK(ev == ESP_IKE_EVENT_NONE && l3 == l2 && memcmp(m3, m2, l2) == 0 && ike_b.rekey_count == 1u,
+          "cached CREATE_CHILD_SA response identical and idempotent");
 
     CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l3, &ev) == ESP_IKE_OK, "rekey finish");
     CHECK(ev == ESP_IKE_EVENT_CHILD_SA_REKEYED, "initiator child SA rekeyed");
@@ -807,11 +809,22 @@ static void test_rfc7383_fragmentation(void) {
     CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "i auth");
     CHECK(ike_a.frag_negotiated == 1u, "initiator negotiated RFC 7383 fragmentation");
 
-    /* Finish IKE_AUTH */
+    /* Finish IKE_AUTH — simulate lost responder IKE_AUTH reply + initiator retransmit (RFC 7296 §2.1) */
     CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "r auth");
     CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED, "r established");
-    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK, "i est");
-    CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED, "i established");
+    {
+        uint8_t m2_retx[ESP_IKE_MAX_MSG_SIZE];
+        size_t l2_retx = 0u;
+        esp_ike_event_t ev_retx = ESP_IKE_EVENT_NONE;
+        CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns + 500000000ULL,
+                           m2_retx, sizeof(m2_retx), &l2_retx, &ev_retx) == ESP_IKE_OK,
+              "responder replays cached IKE_AUTH response on retransmit");
+        CHECK(l2_retx == l2 && memcmp(m2_retx, m2, l2) == 0, "replayed IKE_AUTH response identical");
+        CHECK(ev_retx == ESP_IKE_EVENT_NONE, "no duplicate SA_ESTABLISHED event");
+        CHECK(esp_ike_recv(&ike_a, m2_retx, l2_retx, now_ns + 500000000ULL, NULL, 0u, &l1, &ev) == ESP_IKE_OK,
+              "i est from replayed response");
+        CHECK(ev == ESP_IKE_EVENT_SA_ESTABLISHED, "i established");
+    }
 
     /* 2. CREATE_CHILD_SA with X-Wing (1216 B KE payload) -> MUST fragment into >= 3 SKF packets <= 576 B */
     CHECK(esp_ike_rekey_child_sa(&ike_a, frags[0], sizeof(frags[0]), &flens[0]) == ESP_IKE_OK, "rekey frag 1");
