@@ -98,18 +98,33 @@ Verification gates:
 - **Fuzzing & Sanitizers:** Clang `libFuzzer` + ASan/UBSan covering both
   `esp_decrypt_in_place()` (`fuzz/fuzz_esp_decrypt.c`) and the IKEv2/NAT-T
   parser (`fuzz/fuzz_ikev2_recv.c`).
-- **Live Interop:** tested over UDP/500 and UDP/4500 (NAT-T) against
-  **strongSwan 5.9.13** (`charon` + `swanctl`) for both `AES_GCM_16-256` and
-  `CHACHA20_POLY1305`, with live **TShark 4.2.2** decryption of `IKE_AUTH` `SK`
-  and ESP frames.
+- **Live Interop (Gate 7 CI):** verified on every push over UDP/4500 (NAT-T) against
+  reference **strongSwan 6.0.4** (`charon-systemd` + `swanctl`) across 5 suites:
+  `chacha`, `aesgcm` (AES-NI), `ed25519` (RFC 7427 + `CP`), `rfc9370` (ML-KEM-768
+  `ADDKE1` + RFC 7383 fragmentation + RFC 9242 `IntAuth`), and `roadwarrior`
+  (ML-KEM-768 + Ed25519 + RFC 7296 §3.15 `CP` virtual IP/DNS + MOBIKE `COOKIE2` +
+  RFC 7296 §2.18 `IKE_SA` rekey).
+
+## Road-Warrior VPN Client (`client/`)
+
+A zero-dependency Windows VPN client (`cesp-vpn.exe` CLI + `cesp-vpn-tray.exe` native
+Win32 System Tray GUI, ~370 KB each, no OpenSSL / no Electron) built directly on
+`libcesp.a` + `libcesp_ike.a` + Wintun:
+
+- WireGuard-style `.conf` profiles (`client/example_profile.conf`) & `cesp-vpn.exe keygen`
+- Automatic virtual IP & DNS assignment via RFC 7296 §3.15 `CP(CFG_REQUEST/CFG_REPLY)`
+- Split-tunnel and full-tunnel (`0.0.0.0/0` with `/32` endpoint bypass) + optional Kill-Switch
+- Automatic **MOBIKE** roaming on Wi-Fi/Ethernet IP changes (`NotifyUnicastIpAddressChange`)
+- 1-command Ubuntu VPS **strongSwan 6.0 PQ** gateway installer: `client/deploy/setup_strongswan_vps.sh`
 
 ## Layout
 
 - `include/esp/` — public headers (`esp.h`, `esp_types.h`, `esp_crypto.h`, `esp_replay.h`, `esp_spd.h`, `esp_trace.h`, `esp_ikev2.h`)
 - `src/` — ESP data plane (`esp_crypto.c`, `esp_crypto_aes_gcm.c`, `esp_crypto_aes_ni.c`, `esp_endian.h`, `esp_replay.c`, `esp_packet.c`, `esp_session.c`, `esp_spd.c`, `esp_trace.c`)
 - `src/ike/` — modular IKEv2 control plane (`ikev2_internal.h`, `ikev2_crypto.c`, `ikev2_wire.c`, `ikev2_ed25519.c`, `esp_ikev2.c`)
+- `client/` — Windows Road-Warrior VPN client (`cesp_config.c`, `cesp_win_net.c`, `cesp_tunnel.c`, `cesp_cli.c`, `cesp_tray.c`, `deploy/setup_strongswan_vps.sh`)
 - `third_party/c-xwing/` — freestanding X-Wing / ML-KEM-768 / X25519 submodule
-- `tests/` — RFC vectors, replay/ESN, rekey FSM, SPD, IKEv2, `dudect`, `ctgrind`, channel simulator
+- `tests/` — RFC vectors, replay/ESN, rekey FSM, SPD, IKEv2, `dudect`, `ctgrind`, channel simulator, `interop_strongswan.c`
 - `fuzz/` — `libFuzzer` harnesses (`fuzz_esp_decrypt.c`, `fuzz_ikev2_recv.c`)
 - `examples/` — `baremetal_loopback.c`, `linux_udp_tun.c`, `ikev2_pq_demo.c`, `win_wintun_vpn.c`
 - `docs/TRACEABILITY.md` — requirements-to-test matrix

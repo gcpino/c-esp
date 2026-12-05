@@ -209,6 +209,7 @@ int main(int argc, char **argv) {
         cfg.auth_method        = ESP_IKE_AUTH_ED25519;
         cfg.local_ed25519_seed = CLI_ED_SEED;
         cfg.peer_ed25519_pk    = srv_ed_pk;
+        cfg.request_virtual_ip = 1u;
     } else if (strcmp(suite, "rfc9370") == 0) {
         cfg.aead    = ESP_IKE_AEAD_AES256_GCM;
         cfg.kem     = ESP_IKE_KEM_X25519;
