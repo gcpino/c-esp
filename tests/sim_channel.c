@@ -329,8 +329,32 @@ static int run_throughput_benchmark(void)
         uint64_t g1 = bench_cycles_now();
         double cpb_gcm = (double)(g1 - g0) / ((double)gcm_iters * (double)plen * 2.0);
 
-        printf(" %7zu B    | %10.2f cpb             | %10.2f cpb (bit-sliced/algebraic)\n",
-               plen, cpb_chacha, cpb_gcm);
+        /* 3. RFC 4106 Hardware AES-NI + PCLMULQDQ (when supported) */
+        if (esp_crypto_has_aes_ni()) {
+            esp_context_t tx_hw, rx_hw;
+            (void)esp_context_init(&tx_hw, 1u);
+            (void)esp_context_init(&rx_hw, 1u);
+            (void)esp_context_set_crypto(&tx_hw, esp_crypto_aes256_gcm_hw_vtable());
+            (void)esp_context_set_crypto(&rx_hw, esp_crypto_aes256_gcm_hw_vtable());
+            (void)esp_sa_install(&tx_hw, ESP_DIR_OUTBOUND, 0x30000300u, key, salt, NULL, 1000ULL);
+            (void)esp_sa_install(&rx_hw, ESP_DIR_INBOUND,  0x30000300u, key, salt, NULL, 1000ULL);
+
+            uint64_t h0 = bench_cycles_now();
+            for (uint32_t i = 0u; i < iters; ++i) {
+                size_t flen = 0u, off = 0u, dlen = 0u;
+                uint8_t nh = 0u;
+                (void)esp_encrypt_in_place(&tx_hw, buf, sizeof(buf), ESP_HDR_SIZE, plen,
+                                           4u, 2000ULL, &flen, NULL);
+                (void)esp_decrypt_in_place(&rx_hw, buf, flen, 2000ULL, &off, &dlen, &nh, NULL);
+            }
+            uint64_t h1 = bench_cycles_now();
+            double cpb_hw = (double)(h1 - h0) / ((double)iters * (double)plen * 2.0);
+            printf(" %7zu B    | %10.2f cpb             | %10.2f cpb (C11) | %6.2f cpb (AES-NI)\n",
+                   plen, cpb_chacha, cpb_gcm, cpb_hw);
+        } else {
+            printf(" %7zu B    | %10.2f cpb             | %10.2f cpb (bit-sliced/algebraic)\n",
+                   plen, cpb_chacha, cpb_gcm);
+        }
     }
     printf("====================================================================================\n");
     return 0;

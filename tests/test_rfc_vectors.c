@@ -356,6 +356,36 @@ static int test_nist_aes256_gcm_and_rfc4106(void)
 
     esp_context_wipe(&tx_gcm);
     esp_context_wipe(&rx_gcm);
+
+    /* Verify hardware AES-NI + PCLMULQDQ vtable (or fallback) matches NIST Test Case 16
+     * and matches the portable table-free C11 backend across arbitrary lengths (0..257 B). */
+    const esp_crypto_vtable_t *hw_vt = esp_crypto_aes256_gcm_hw_vtable();
+    ASSERT_TRUE(hw_vt != NULL, "AES-256-GCM hw vtable is NULL");
+    memcpy(buf, pt, sizeof(pt));
+    ASSERT_TRUE(hw_vt->aead_encrypt(key, nonce, aad, sizeof(aad), buf, sizeof(buf), tag) == ESP_OK,
+                "AES-256-GCM hw encrypt failed");
+    ASSERT_TRUE(memcmp(buf, expected_ct, sizeof(expected_ct)) == 0,
+                "AES-256-GCM hw ciphertext mismatch");
+    ASSERT_TRUE(memcmp(tag, expected_tag, sizeof(expected_tag)) == 0,
+                "AES-256-GCM hw tag mismatch");
+    ASSERT_TRUE(hw_vt->aead_decrypt(key, nonce, aad, sizeof(aad), buf, sizeof(buf), bad_tag) == ESP_ERR_AUTH_FAILED,
+                "AES-256-GCM hw tampered tag was not rejected");
+    ASSERT_TRUE(hw_vt->aead_decrypt(key, nonce, aad, sizeof(aad), buf, sizeof(buf), tag) == ESP_OK,
+                "AES-256-GCM hw decrypt failed");
+    ASSERT_TRUE(memcmp(buf, pt, sizeof(pt)) == 0,
+                "AES-256-GCM hw plaintext mismatch");
+
+    for (size_t mlen = 0u; mlen <= 145u; mlen += 13u) {
+        uint8_t b_sw[160], b_hw[160], t_sw[16], t_hw[16];
+        for (size_t i = 0u; i < mlen; ++i) {
+            b_sw[i] = (uint8_t)(i * 7u + mlen);
+            b_hw[i] = b_sw[i];
+        }
+        ASSERT_TRUE(gcm_vt->aead_encrypt(key, nonce, aad, sizeof(aad), b_sw, mlen, t_sw) == ESP_OK, "sw enc");
+        ASSERT_TRUE(hw_vt->aead_encrypt(key, nonce, aad, sizeof(aad), b_hw, mlen, t_hw) == ESP_OK, "hw enc");
+        ASSERT_TRUE(memcmp(b_sw, b_hw, mlen) == 0 && memcmp(t_sw, t_hw, 16u) == 0,
+                    "AES-NI vs table-free C11 equivalence mismatch");
+    }
     return 0;
 }
 

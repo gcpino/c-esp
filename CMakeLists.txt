@@ -5,6 +5,7 @@
 set(CESP_SRCS
     src/esp_crypto.c
     src/esp_crypto_aes_gcm.c
+    src/esp_crypto_aes_ni.c
     src/esp_packet.c
     src/esp_replay.c
     src/esp_session.c

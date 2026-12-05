@@ -278,7 +278,7 @@ void ikev2_compute_nat_detection_hash(uint64_t spi_i, uint64_t spi_r,
 const esp_crypto_vtable_t *ikev2_aead_vtable(esp_ike_aead_t aead) {
     switch (aead) {
         case ESP_IKE_AEAD_CHACHA20_POLY1305: return esp_crypto_default_vtable();
-        case ESP_IKE_AEAD_AES256_GCM:        return esp_crypto_aes256_gcm_vtable();
+        case ESP_IKE_AEAD_AES256_GCM:        return esp_crypto_aes256_gcm_hw_vtable();
         default:                             return NULL;
     }
 }

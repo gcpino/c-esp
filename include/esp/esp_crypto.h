@@ -29,9 +29,21 @@ typedef struct {
 const esp_crypto_vtable_t *esp_crypto_default_vtable(void);
 
 /**
- * @brief Return a pointer to the built-in RFC 4106 / NIST SP 800-38D AES-256-GCM AEAD vtable.
+ * @brief Return a pointer to the built-in RFC 4106 / NIST SP 800-38D AES-256-GCM AEAD vtable
+ *        (portable table-free constant-time C11).
  */
 const esp_crypto_vtable_t *esp_crypto_aes256_gcm_vtable(void);
+
+/**
+ * @brief Return a pointer to the hardware-accelerated AES-256-GCM vtable (x86_64 AES-NI +
+ *        PCLMULQDQ via runtime CPUID) with automatic fallback to the table-free C11 vtable.
+ */
+const esp_crypto_vtable_t *esp_crypto_aes256_gcm_hw_vtable(void);
+
+/**
+ * @brief Return 1 if the current CPU supports AES-NI + PCLMULQDQ + SSSE3, 0 otherwise.
+ */
+int esp_crypto_has_aes_ni(void);
 
 /**
  * @brief Encrypt `buf[0..len-1]` in place using RFC 8439 ChaCha20-Poly1305 and write the 16-byte tag.
