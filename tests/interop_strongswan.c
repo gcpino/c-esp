@@ -215,6 +215,17 @@ int main(int argc, char **argv) {
         cfg.addke1  = ESP_IKE_KEM_MLKEM768_IANA;
         cfg.psk     = PSK;
         cfg.psk_len = sizeof(PSK) - 1u;
+    } else if (strcmp(suite, "roadwarrior") == 0) {
+        static const uint8_t ID_I_RW[] = "client-ed25519.c-esp.test";
+        cfg.local_id           = ID_I_RW;
+        cfg.local_id_len       = sizeof(ID_I_RW) - 1u;
+        cfg.aead               = ESP_IKE_AEAD_AES256_GCM;
+        cfg.kem                = ESP_IKE_KEM_X25519;
+        cfg.addke1             = ESP_IKE_KEM_MLKEM768_IANA;
+        cfg.auth_method        = ESP_IKE_AUTH_ED25519;
+        cfg.local_ed25519_seed = CLI_ED_SEED;
+        cfg.peer_ed25519_pk    = srv_ed_pk;
+        cfg.request_virtual_ip = 1u;
     } else {
         fprintf(stderr, "Unknown suite: %s\n", suite);
         close(sock);
@@ -248,6 +259,20 @@ int main(int argc, char **argv) {
            (unsigned)ike.intermediate_negotiated,
            (unsigned)esp.tx_sa.spi, (unsigned)ike.local_child_spi);
 
+    if (cfg.request_virtual_ip) {
+        if (ike.assigned_ip == 0u || ike.assigned_dns_count == 0u) {
+            fprintf(stderr, "[FAIL] [%s] CP(CFG_REPLY) did not assign virtual IP/DNS!\n", suite);
+            close(sock);
+            return 1;
+        }
+        printf("[PASS] [%s] RFC 7296 §3.15 CP assigned Virtual IP=%u.%u.%u.%u DNS=%u.%u.%u.%u!\n",
+               suite,
+               (unsigned)((ike.assigned_ip >> 24) & 0xFFu), (unsigned)((ike.assigned_ip >> 16) & 0xFFu),
+               (unsigned)((ike.assigned_ip >> 8) & 0xFFu),  (unsigned)(ike.assigned_ip & 0xFFu),
+               (unsigned)((ike.assigned_dns[0] >> 24) & 0xFFu), (unsigned)((ike.assigned_dns[0] >> 16) & 0xFFu),
+               (unsigned)((ike.assigned_dns[0] >> 8) & 0xFFu),  (unsigned)(ike.assigned_dns[0] & 0xFFu));
+    }
+
     /* 2. Test MOBIKE live port roam against strongSwan (rebind new local UDP port!) */
     if (ike.mobike_negotiated) {
         uint16_t new_port = 0u;
@@ -268,7 +293,7 @@ int main(int argc, char **argv) {
     }
 
     /* 3. Test CREATE_CHILD_SA PFS Rekey against strongSwan */
-    if (strcmp(suite, "rfc9370") != 0) {
+    if (strcmp(suite, "rfc9370") != 0 && strcmp(suite, "roadwarrior") != 0) {
         uint32_t old_spi = esp.tx_sa.spi;
         if (esp_ike_rekey_child_sa(&ike, tx, sizeof(tx), &tx_len) != ESP_IKE_OK ||
             send_all_ike(sock, &peer, &ike, tx, tx_len) != 0 ||
@@ -279,6 +304,20 @@ int main(int argc, char **argv) {
         }
         printf("[PASS] [%s] CREATE_CHILD_SA PFS rekey succeeded against strongSwan (0x%08X -> 0x%08X)!\n",
                suite, (unsigned)old_spi, (unsigned)esp.tx_sa.spi);
+    }
+
+    /* 3b. Test RFC 7296 §2.18 IKE_SA Rekey on roadwarrior suite against strongSwan */
+    if (strcmp(suite, "roadwarrior") == 0) {
+        uint64_t old_spi_i = ike.spi_i;
+        if (esp_ike_rekey_ike_sa(&ike, tx, sizeof(tx), &tx_len) != ESP_IKE_OK ||
+            send_all_ike(sock, &peer, &ike, tx, tx_len) != 0 ||
+            recv_until_event(sock, &peer, &ike, ESP_IKE_EVENT_IKE_REKEYED, 5000) != 0) {
+            fprintf(stderr, "[FAIL] [%s] RFC 7296 §2.18 IKE_SA rekey failed against strongSwan\n", suite);
+            close(sock);
+            return 1;
+        }
+        printf("[PASS] [%s] RFC 7296 §2.18 IKE_SA rekey succeeded against strongSwan (SPIi 0x%016llX -> 0x%016llX)!\n",
+               suite, (unsigned long long)old_spi_i, (unsigned long long)ike.spi_i);
     }
 
     /* 4. Clean INFORMATIONAL Delete */

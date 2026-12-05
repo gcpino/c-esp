@@ -115,7 +115,8 @@ jobs:
             }
             cesp-ed25519 {
               version = 2
-              proposals = chacha20poly1305-prfsha256-curve25519,aes256gcm16-prfsha256-curve25519
+              proposals = chacha20poly1305-prfsha256-curve25519,aes256gcm16-prfsha256-curve25519-ke1_mlkem768,aes256gcm16-prfsha256-curve25519
+              pools = vpn_pool
               fragmentation = yes
               mobike = yes
               local {
@@ -136,6 +137,12 @@ jobs:
                   policies = no
                 }
               }
+            }
+          }
+          pools {
+            vpn_pool {
+              addrs = 10.200.0.0/24
+              dns = 1.1.1.1, 9.9.9.9
             }
           }
           secrets {
@@ -159,8 +166,10 @@ jobs:
           RC3=$?
           ./build/interop_strongswan --suite rfc9370
           RC4=$?
-          if [ $RC1 -ne 0 ] || [ $RC2 -ne 0 ] || [ $RC3 -ne 0 ] || [ $RC4 -ne 0 ]; then
-            echo "=== Exit codes: chacha=$RC1 aesgcm=$RC2 ed25519=$RC3 rfc9370=$RC4 ==="
+          ./build/interop_strongswan --suite roadwarrior
+          RC5=$?
+          if [ $RC1 -ne 0 ] || [ $RC2 -ne 0 ] || [ $RC3 -ne 0 ] || [ $RC4 -ne 0 ] || [ $RC5 -ne 0 ]; then
+            echo "=== Exit codes: chacha=$RC1 aesgcm=$RC2 ed25519=$RC3 rfc9370=$RC4 roadwarrior=$RC5 ==="
             sudo journalctl -u strongswan --no-pager -n 120 || true
             exit 1
           fi

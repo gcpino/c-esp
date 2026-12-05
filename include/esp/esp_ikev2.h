@@ -80,6 +80,7 @@ typedef enum {
     ESP_IKE_PAYLOAD_TSI    = 44u,
     ESP_IKE_PAYLOAD_TSR    = 45u,
     ESP_IKE_PAYLOAD_SK     = 46u,
+    ESP_IKE_PAYLOAD_CP     = 47u, /**< RFC 7296 §3.15 Configuration Payload. */
     ESP_IKE_PAYLOAD_SKF    = 53u  /**< RFC 7383 Encrypted Fragment payload. */
 } esp_ike_payload_t;
 
@@ -92,10 +93,13 @@ typedef enum {
     ESP_IKE_NOTIFY_INVALID_KE_PAYLOAD           = 17u,
     ESP_IKE_NOTIFY_AUTHENTICATION_FAILED        = 24u,
     ESP_IKE_NOTIFY_TS_UNACCEPTABLE              = 38u,
+    ESP_IKE_NOTIFY_TEMPORARY_FAILURE            = 43u, /**< RFC 7296 §2.25. */
     ESP_IKE_NOTIFY_NAT_DETECTION_SOURCE_IP      = 16388u,
     ESP_IKE_NOTIFY_NAT_DETECTION_DESTINATION_IP = 16389u,
+    ESP_IKE_NOTIFY_COOKIE                       = 16390u, /**< RFC 7296 §2.6. */
     ESP_IKE_NOTIFY_REKEY_SA                     = 16393u,
     ESP_IKE_NOTIFY_MOBIKE_SUPPORTED             = 16396u, /**< RFC 4555 §3.4. */
+    ESP_IKE_NOTIFY_COOKIE2                      = 16398u, /**< RFC 4555 §3.10. */
     ESP_IKE_NOTIFY_UPDATE_SA_ADDRESSES          = 16400u, /**< RFC 4555 §3.5. */
     ESP_IKE_NOTIFY_FRAGMENTATION_SUPPORTED      = 16430u, /**< RFC 7383 §2.4. */
     ESP_IKE_NOTIFY_SIGNATURE_HASH_ALGORITHMS    = 16431u, /**< RFC 7427 §4. */
@@ -179,7 +183,8 @@ typedef enum {
     ESP_IKE_EVENT_PEER_DEAD        = 7, /**< Max retransmits exceeded; IKE & ESP contexts wiped. */
     ESP_IKE_EVENT_NAT_KEEPALIVE    = 8,  /**< 1-byte 0xFF RFC 3948 NAT keepalive sent or received. */
     ESP_IKE_EVENT_FRAGMENT_RECV    = 9,  /**< Authenticated RFC 7383 SKF stored; awaiting remaining fragments. */
-    ESP_IKE_EVENT_MOBIKE_UPDATED   = 10  /**< RFC 4555 MOBIKE address update authenticated/confirmed. */
+    ESP_IKE_EVENT_MOBIKE_UPDATED   = 10, /**< RFC 4555 MOBIKE address update authenticated/confirmed. */
+    ESP_IKE_EVENT_IKE_REKEYED      = 11  /**< RFC 7296 §2.18 IKE SA keys & SPIs rotated. */
 } esp_ike_event_t;
 
 /**
@@ -233,6 +238,7 @@ typedef struct {
     uint64_t          nat_keepalive_interval_ns; /**< NAT keepalive interval (0 = 20s when enable_natt=1). */
     uint16_t          max_frag_size;    /**< RFC 7383 max UDP payload bytes (0 = disabled; >= 128 enables). */
     uint8_t           enable_mobike;    /**< 1 to negotiate RFC 4555 MOBIKE roaming. */
+    uint8_t           request_virtual_ip; /**< 1 to send RFC 7296 §3.15 CP(CFG_REQUEST) for IP/DNS. */
     esp_ike_rng_fn    rng;              /**< CSPRNG callback. */
     void             *rng_ctx;          /**< Opaque context passed to `rng`. */
 } esp_ike_config_t;
@@ -333,6 +339,21 @@ typedef struct {
     uint16_t           peer_port;
     uint32_t           dpd_msg_id;
     uint32_t           mobike_msg_id;
+    uint8_t            request_virtual_ip;
+    uint32_t           assigned_ip;         /**< RFC 7296 §3.15 INTERNAL_IP4_ADDRESS (host order). */
+    uint32_t           assigned_netmask;    /**< RFC 7296 §3.15 INTERNAL_IP4_NETMASK (host order). */
+    uint32_t           assigned_dns[2];     /**< RFC 7296 §3.15 INTERNAL_IP4_DNS (host order). */
+    uint8_t            assigned_dns_count;
+    uint8_t            init_cookie[64];     /**< RFC 7296 §2.6 DoS protection cookie. */
+    size_t             init_cookie_len;
+    uint8_t            init_retry_count;
+    uint8_t            mobike_cookie2[16];  /**< RFC 4555 §3.10 MOBIKE return-routability COOKIE2. */
+    uint8_t            mobike_cookie2_valid;
+    uint8_t            rx_cookie2[16];
+    uint8_t            rx_cookie2_valid;
+    uint8_t            ike_rekey_pending;   /**< 1 while awaiting CREATE_CHILD_SA IKE_SA rekey reply. */
+    uint64_t           new_ike_spi_i;
+    uint32_t           ike_rekey_count;
     uint8_t            last_tx_buf[ESP_IKE_MAX_MSG_SIZE];
     size_t             last_tx_len;
 
@@ -471,6 +492,12 @@ esp_ike_err_t esp_ike_poll(esp_ike_ctx_t *ike, uint64_t now_ns,
  */
 esp_ike_err_t esp_ike_rekey_child_sa(esp_ike_ctx_t *ike,
                                      uint8_t *out_buf, size_t out_cap, size_t *out_len);
+
+/**
+ * @brief Initiate an RFC 7296 §2.18 `CREATE_CHILD_SA` IKE_SA rekey (rotates IKE SPIs & SK_* keys).
+ */
+esp_ike_err_t esp_ike_rekey_ike_sa(esp_ike_ctx_t *ike,
+                                   uint8_t *out_buf, size_t out_cap, size_t *out_len);
 
 /**
  * @brief Initiate an RFC 4555 MOBIKE `UPDATE_SA_ADDRESSES` exchange after local IP/port roaming.

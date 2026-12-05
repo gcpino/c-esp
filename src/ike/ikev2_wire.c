@@ -77,6 +77,26 @@ size_t ikev2_build_sa_ike_body(uint8_t *buf, uint8_t proposal_num,
     return off;
 }
 
+size_t ikev2_build_sa_ike_rekey_body(uint8_t *buf, uint8_t proposal_num, uint64_t new_spi,
+                                     esp_ike_aead_t aead, esp_ike_kem_t kem) {
+    size_t off = 16u;
+    int need_kl = (aead == ESP_IKE_AEAD_AES256_GCM);
+
+    off += write_transform(buf + off, 3u, IKE_TRANS_ENCR, (uint16_t)aead, need_kl);
+    off += write_transform(buf + off, 3u, IKE_TRANS_PRF,  IKE_PRF_HMAC_SHA2_256, 0);
+    off += write_transform(buf + off, 0u, IKE_TRANS_KE,   (uint16_t)kem, 0);
+
+    buf[0] = 0u;
+    buf[1] = 0u;
+    ikev2_store_be16(buf + 2u, (uint16_t)off);
+    buf[4] = proposal_num;
+    buf[5] = IKE_PROTO_IKE;
+    buf[6] = 8u;
+    buf[7] = 3u;
+    ikev2_store_be64(buf + 8u, new_spi);
+    return off;
+}
+
 size_t ikev2_build_sa_esp_body(uint8_t *buf, uint8_t proposal_num, uint32_t spi,
                                 esp_ike_aead_t aead, uint8_t enable_esn,
                                 int include_ke, esp_ike_kem_t kem) {
@@ -193,6 +213,122 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
     }
 
     return ESP_IKE_ERR_UNSUPPORTED;
+}
+
+esp_ike_err_t ikev2_parse_sa_ike_rekey_body(const uint8_t *body, size_t body_len,
+                                            esp_ike_aead_t expected_aead,
+                                            esp_ike_kem_t expected_kem,
+                                            uint8_t *out_proposal_num,
+                                            uint64_t *out_ike_spi) {
+    size_t off = 0u;
+
+    while (off < body_len) {
+        uint8_t more_p, prop_num, proto, spi_size, num_trans;
+        uint16_t prop_len;
+        size_t t_off, t_end;
+        uint8_t t_idx;
+        int ok_encr = 0, ok_prf = 0, ok_ke = 0;
+
+        if (off + 8u > body_len) {
+            return ESP_IKE_ERR_MALFORMED;
+        }
+        more_p    = body[off];
+        prop_len  = ikev2_load_be16(body + off + 2u);
+        prop_num  = body[off + 4u];
+        proto     = body[off + 5u];
+        spi_size  = body[off + 6u];
+        num_trans = body[off + 7u];
+
+        if (prop_len < 8u + (uint16_t)spi_size || off + (size_t)prop_len > body_len) {
+            return ESP_IKE_ERR_MALFORMED;
+        }
+
+        t_off = off + 8u + (size_t)spi_size;
+        t_end = off + (size_t)prop_len;
+        for (t_idx = 0u; t_idx < num_trans; ++t_idx) {
+            uint16_t t_len, t_id;
+            uint8_t t_type;
+            if (t_off + 8u > t_end) {
+                return ESP_IKE_ERR_MALFORMED;
+            }
+            t_len  = ikev2_load_be16(body + t_off + 2u);
+            t_type = body[t_off + 4u];
+            t_id   = ikev2_load_be16(body + t_off + 6u);
+            if (t_len < 8u || t_off + (size_t)t_len > t_end) {
+                return ESP_IKE_ERR_MALFORMED;
+            }
+            if (t_type == IKE_TRANS_ENCR && t_id == (uint16_t)expected_aead) {
+                if (expected_aead == ESP_IKE_AEAD_AES256_GCM) {
+                    if (t_len >= 12u &&
+                        ikev2_load_be16(body + t_off + 8u)  == IKE_ATTR_KEY_LENGTH &&
+                        ikev2_load_be16(body + t_off + 10u) == 256u) {
+                        ok_encr = 1;
+                    }
+                } else {
+                    ok_encr = 1;
+                }
+            } else if (t_type == IKE_TRANS_PRF && t_id == IKE_PRF_HMAC_SHA2_256) {
+                ok_prf = 1;
+            } else if (t_type == IKE_TRANS_KE && t_id == (uint16_t)expected_kem) {
+                ok_ke = 1;
+            }
+            t_off += (size_t)t_len;
+        }
+
+        if (proto == IKE_PROTO_IKE && spi_size == 8u && ok_encr && ok_prf && ok_ke) {
+            if (out_proposal_num != NULL) *out_proposal_num = prop_num;
+            if (out_ike_spi != NULL)      *out_ike_spi      = ikev2_load_be64(body + off + 8u);
+            return ESP_IKE_OK;
+        }
+
+        off += (size_t)prop_len;
+        if (more_p == 0u) {
+            break;
+        }
+    }
+
+    return ESP_IKE_ERR_UNSUPPORTED;
+}
+
+/* RFC 7296 §3.15 Configuration Payload: CFG_REQUEST for INTERNAL_IP4_ADDRESS + INTERNAL_IP4_DNS */
+size_t ikev2_build_cp_request_body(uint8_t *buf) {
+    buf[0] = 1u; /* CFG_REQUEST */
+    buf[1] = 0u;
+    buf[2] = 0u;
+    buf[3] = 0u;
+    /* Attribute 1: INTERNAL_IP4_ADDRESS (type=1, len=0) */
+    ikev2_store_be16(buf + 4u, 1u);
+    ikev2_store_be16(buf + 6u, 0u);
+    /* Attribute 2: INTERNAL_IP4_DNS (type=3, len=0) */
+    ikev2_store_be16(buf + 8u, 3u);
+    ikev2_store_be16(buf + 10u, 0u);
+    return 12u;
+}
+
+void ikev2_parse_cp_reply_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t body_len) {
+    size_t off = 4u;
+    if (body_len < 4u || body[0] != 2u) { /* CFG_REPLY = 2 */
+        return;
+    }
+    while (off + 4u <= body_len) {
+        uint16_t attr_type = (uint16_t)(ikev2_load_be16(body + off) & 0x7FFFu);
+        uint16_t attr_len  = ikev2_load_be16(body + off + 2u);
+        off += 4u;
+        if (off + (size_t)attr_len > body_len) {
+            break;
+        }
+        if (attr_type == 1u && attr_len == 4u) { /* INTERNAL_IP4_ADDRESS */
+            ike->assigned_ip = ikev2_load_be32(body + off);
+            if (ike->assigned_netmask == 0u) {
+                ike->assigned_netmask = 0xFFFFFFFFu;
+            }
+        } else if (attr_type == 2u && attr_len == 4u) { /* INTERNAL_IP4_NETMASK */
+            ike->assigned_netmask = ikev2_load_be32(body + off);
+        } else if (attr_type == 3u && attr_len == 4u && ike->assigned_dns_count < 2u) { /* INTERNAL_IP4_DNS */
+            ike->assigned_dns[ike->assigned_dns_count++] = ikev2_load_be32(body + off);
+        }
+        off += (size_t)attr_len;
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -948,6 +1084,18 @@ void ikev2_parse_notify_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t bod
                proto == 0u && spi_size == 0u &&
                ike->addke1 != ESP_IKE_KEM_NONE) {
         ike->intermediate_negotiated = 1u;
+    } else if (ntype == (uint16_t)ESP_IKE_NOTIFY_COOKIE &&
+               proto == 0u && spi_size == 0u) {
+        size_t clen = body_len - data_off;
+        if (clen >= 1u && clen <= sizeof(ike->init_cookie)) {
+            memcpy(ike->init_cookie, body + data_off, clen);
+            ike->init_cookie_len = clen;
+        }
+    } else if (ntype == (uint16_t)ESP_IKE_NOTIFY_COOKIE2 &&
+               proto == 0u && spi_size == 0u &&
+               (body_len - data_off) == 16u) {
+        memcpy(ike->rx_cookie2, body + data_off, 16u);
+        ike->rx_cookie2_valid = 1u;
     }
 }
 

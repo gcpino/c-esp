@@ -433,6 +433,49 @@ void ikev2_update_ike_keys_intermediate(esp_ike_ctx_t *ike, const uint8_t shared
     esp_secure_zero(keymat, sizeof(keymat));
 }
 
+/* RFC 7296 §2.18: SKEYSEED_new = prf(SK_d_old, g^ir | Ni | Nr) -> rotate IKE SA keys & SPIs */
+void ikev2_rekey_ike_keys(esp_ike_ctx_t *ike, const uint8_t shared_secret[32],
+                          const uint8_t ni[ESP_IKE_NONCE_SIZE],
+                          const uint8_t nr[ESP_IKE_NONCE_SIZE],
+                          uint64_t new_spi_i, uint64_t new_spi_r) {
+    uint8_t in_seed[32u + ESP_IKE_NONCE_SIZE * 2u];
+    uint8_t skeyseed[32];
+    uint8_t seed[ESP_IKE_NONCE_SIZE * 2u + 16u];
+    uint8_t keymat[IKE_KEYMAT_SIZE];
+
+    memcpy(in_seed,                            shared_secret, 32u);
+    memcpy(in_seed + 32u,                      ni,            ESP_IKE_NONCE_SIZE);
+    memcpy(in_seed + 32u + ESP_IKE_NONCE_SIZE, nr,            ESP_IKE_NONCE_SIZE);
+
+    ikev2_prf_hmac_sha256(ike->sk_d, 32u, in_seed, sizeof(in_seed), skeyseed);
+
+    memcpy(seed,                      ni, ESP_IKE_NONCE_SIZE);
+    memcpy(seed + ESP_IKE_NONCE_SIZE, nr, ESP_IKE_NONCE_SIZE);
+    ikev2_store_be64(seed + 64u, new_spi_i);
+    ikev2_store_be64(seed + 72u, new_spi_r);
+
+    prf_plus(skeyseed, seed, sizeof(seed), keymat, sizeof(keymat));
+
+    memcpy(ike->sk_d,       keymat +   0u, 32u);
+    memcpy(ike->sk_ei,      keymat +  32u, 32u);
+    memcpy(ike->sk_ei_salt, keymat +  64u,  4u);
+    memcpy(ike->sk_er,      keymat +  68u, 32u);
+    memcpy(ike->sk_er_salt, keymat + 100u,  4u);
+    memcpy(ike->sk_pi,      keymat + 104u, 32u);
+    memcpy(ike->sk_pr,      keymat + 136u, 32u);
+
+    ike->spi_i          = new_spi_i;
+    ike->spi_r          = new_spi_r;
+    ike->next_tx_msg_id = 0u;
+    ike->next_rx_msg_id = 0u;
+    ike->sk_tx_iv       = 0u;
+
+    esp_secure_zero(in_seed, sizeof(in_seed));
+    esp_secure_zero(skeyseed, sizeof(skeyseed));
+    esp_secure_zero(seed, sizeof(seed));
+    esp_secure_zero(keymat, sizeof(keymat));
+}
+
 /* RFC 9242 §3.3.2:
  *   IntAuth_*A = IKE_HDR(Next=SK, AdjustedLen=28+4+inner_len) ||
  *                SK_HDR(Next=inner_first_pl, AdjustedPlLen=4+inner_len)

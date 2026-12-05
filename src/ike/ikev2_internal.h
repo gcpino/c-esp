@@ -105,6 +105,10 @@ int    ikev2_kem_decaps(esp_ike_kem_t kem, uint8_t ss[32],
 
 void ikev2_derive_ike_keys(esp_ike_ctx_t *ike, const uint8_t shared_secret[32]);
 void ikev2_update_ike_keys_intermediate(esp_ike_ctx_t *ike, const uint8_t shared_secret[32]);
+void ikev2_rekey_ike_keys(esp_ike_ctx_t *ike, const uint8_t shared_secret[32],
+                          const uint8_t ni[ESP_IKE_NONCE_SIZE],
+                          const uint8_t nr[ESP_IKE_NONCE_SIZE],
+                          uint64_t new_spi_i, uint64_t new_spi_r);
 void ikev2_compute_int_auth(const uint8_t sk_p[32],
                             uint64_t spi_i, uint64_t spi_r, uint8_t flags,
                             uint8_t inner_first_pl,
@@ -132,6 +136,8 @@ esp_ike_err_t ikev2_natt_prepend_marker(const esp_ike_ctx_t *ike,
                                         uint8_t *buf, size_t cap, size_t *len);
 size_t ikev2_build_sa_ike_body(uint8_t *buf, uint8_t proposal_num,
                                esp_ike_aead_t aead, esp_ike_kem_t kem, esp_ike_kem_t addke1);
+size_t ikev2_build_sa_ike_rekey_body(uint8_t *buf, uint8_t proposal_num, uint64_t new_spi,
+                                     esp_ike_aead_t aead, esp_ike_kem_t kem);
 size_t ikev2_build_sa_esp_body(uint8_t *buf, uint8_t proposal_num, uint32_t spi,
                                esp_ike_aead_t aead, uint8_t enable_esn,
                                int include_ke, esp_ike_kem_t kem);
@@ -143,6 +149,13 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
                                   esp_ike_kem_t expected_addke1,
                                   uint8_t *out_proposal_num,
                                   uint32_t *out_spi);
+esp_ike_err_t ikev2_parse_sa_ike_rekey_body(const uint8_t *body, size_t body_len,
+                                            esp_ike_aead_t expected_aead,
+                                            esp_ike_kem_t expected_kem,
+                                            uint8_t *out_proposal_num,
+                                            uint64_t *out_ike_spi);
+size_t        ikev2_build_cp_request_body(uint8_t *buf);
+void          ikev2_parse_cp_reply_body(esp_ike_ctx_t *ike, const uint8_t *body, size_t body_len);
 
 esp_ike_ts_t  ikev2_normalize_ts(const esp_ike_ts_t *ts);
 size_t        ikev2_build_ts_body(uint8_t *buf, const esp_ike_ts_t *ts);

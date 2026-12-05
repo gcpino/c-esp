@@ -1287,6 +1287,110 @@ static void test_ed25519_rfc7427_auth(void) {
     printf("[PASS] RFC 7427 + RFC 8032 Ed25519 Digital Signature Auth (TV1 + X-Wing + pinned-key reject)\n");
 }
 
+static void test_roadwarrior_ike_rekey_cookie_and_cookie2(void) {
+    static const uint8_t psk[]  = "roadwarrior-ike-rekey-cookie-psk";
+    static const uint8_t id_a[] = "client.roadwarrior.test";
+    static const uint8_t id_b[] = "gw.roadwarrior.test";
+    esp_context_t esp_a, esp_b;
+    esp_ike_ctx_t ike_a, ike_b;
+    esp_ike_config_t cfg_a, cfg_b;
+    det_rng_t rng_a = {0x9988776655443322ULL};
+    det_rng_t rng_b = {0x1122334455667788ULL};
+    uint8_t m1[ESP_IKE_MAX_MSG_SIZE], m2[ESP_IKE_MAX_MSG_SIZE];
+    size_t l1 = 0u, l2 = 0u;
+    esp_ike_event_t ev = ESP_IKE_EVENT_NONE;
+    uint64_t now_ns = 20000000000ULL;
+    uint64_t old_spi_i, old_spi_r;
+
+    CHECK(esp_context_init(&esp_a, 1u) == ESP_OK, "rw esp_a");
+    CHECK(esp_context_init(&esp_b, 1u) == ESP_OK, "rw esp_b");
+
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    cfg_a.role               = ESP_IKE_ROLE_INITIATOR;
+    cfg_a.aead               = ESP_IKE_AEAD_AES256_GCM;
+    cfg_a.kem                = ESP_IKE_KEM_X25519;
+    cfg_a.psk                = psk;
+    cfg_a.psk_len            = sizeof(psk) - 1u;
+    cfg_a.local_id           = id_a;
+    cfg_a.local_id_len       = sizeof(id_a) - 1u;
+    cfg_a.peer_id            = id_b;
+    cfg_a.peer_id_len        = sizeof(id_b) - 1u;
+    cfg_a.enable_mobike      = 1u;
+    cfg_a.request_virtual_ip = 1u;
+    cfg_a.rng                = det_rng;
+    cfg_a.rng_ctx            = &rng_a;
+
+    cfg_b = cfg_a;
+    cfg_b.role               = ESP_IKE_ROLE_RESPONDER;
+    cfg_b.local_id           = id_b;
+    cfg_b.local_id_len       = sizeof(id_b) - 1u;
+    cfg_b.peer_id            = id_a;
+    cfg_b.peer_id_len        = sizeof(id_a) - 1u;
+    cfg_b.request_virtual_ip = 0u;
+    cfg_b.rng_ctx            = &rng_b;
+
+    CHECK(esp_ike_init(&ike_a, &esp_a, &cfg_a) == ESP_IKE_OK, "rw init a");
+    CHECK(esp_ike_init(&ike_b, &esp_b, &cfg_b) == ESP_IKE_OK, "rw init b");
+
+    /* 1. Simulate responder N(COOKIE) challenge on initial IKE_SA_INIT -> initiator auto-retries */
+    CHECK(esp_ike_initiate(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "rw sa_init 1");
+    {
+        uint8_t cookie_resp[64];
+        size_t clen = 28u + 4u + 4u + 8u; /* IKE hdr + Notify hdr + 8B cookie */
+        memset(cookie_resp, 0, sizeof(cookie_resp));
+        memcpy(cookie_resp, m1, 8u); /* echo SPI_I */
+        cookie_resp[16] = (uint8_t)ESP_IKE_PAYLOAD_NOTIFY;
+        cookie_resp[17] = ESP_IKE_VERSION;
+        cookie_resp[18] = (uint8_t)ESP_IKE_EXCH_SA_INIT;
+        cookie_resp[19] = 0x20u; /* RESPONSE */
+        cookie_resp[27] = (uint8_t)clen;
+        cookie_resp[28] = 0u;
+        cookie_resp[31] = 16u; /* notify pl_len = 4 + 4 + 8 */
+        cookie_resp[34] = (uint8_t)(ESP_IKE_NOTIFY_COOKIE >> 8);
+        cookie_resp[35] = (uint8_t)(ESP_IKE_NOTIFY_COOKIE & 0xFFu);
+        memcpy(cookie_resp + 36u, "TESTCOOK", 8u);
+
+        CHECK(esp_ike_recv(&ike_a, cookie_resp, clen, now_ns, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK,
+              "rw cookie retry ok");
+        CHECK(ike_a.init_retry_count == 1u && ike_a.init_cookie_len == 8u && l1 > 0u,
+              "rw cookie stored and IKE_SA_INIT re-emitted");
+        CHECK(m1[16] == (uint8_t)ESP_IKE_PAYLOAD_NOTIFY, "rw cookie is first payload per RFC 7296 §2.6");
+    }
+
+    /* 2. Complete handshake with cookie-bearing IKE_SA_INIT */
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK, "rw r sa_init");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, m1, sizeof(m1), &l1, &ev) == ESP_IKE_OK, "rw i auth");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_SA_ESTABLISHED, "rw r established");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_SA_ESTABLISHED, "rw i established");
+
+    /* 3. RFC 7296 §2.18 IKE_SA Rekey (rotates IKE SPIs & SK_* keys) */
+    old_spi_i = ike_a.spi_i;
+    old_spi_r = ike_a.spi_r;
+    CHECK(esp_ike_rekey_ike_sa(&ike_a, m1, sizeof(m1), &l1) == ESP_IKE_OK, "rw i ike rekey req");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_IKE_REKEYED, "rw r ike rekeyed");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_IKE_REKEYED, "rw i ike rekeyed");
+    CHECK(ike_a.spi_i != old_spi_i && ike_a.spi_r != old_spi_r, "rw IKE SPIs rotated");
+    CHECK(ike_a.spi_i == ike_b.spi_i && ike_a.spi_r == ike_b.spi_r, "rw peers agree on new IKE SPIs");
+
+    /* 4. RFC 4555 §3.10 MOBIKE with COOKIE2 over the NEW rekeyed IKE SA */
+    CHECK(esp_ike_update_addresses(&ike_a, 0x0A000002u, 4500u, m1, sizeof(m1), &l1) == ESP_IKE_OK,
+          "rw mobike cookie2 req");
+    CHECK(esp_ike_recv(&ike_b, m1, l1, now_ns, m2, sizeof(m2), &l2, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_MOBIKE_UPDATED, "rw r mobike cookie2 echo");
+    CHECK(esp_ike_recv(&ike_a, m2, l2, now_ns, NULL, 0u, &l1, &ev) == ESP_IKE_OK &&
+          ev == ESP_IKE_EVENT_MOBIKE_UPDATED, "rw i mobike cookie2 verified");
+
+    esp_ike_wipe(&ike_a);
+    esp_ike_wipe(&ike_b);
+    esp_context_wipe(&esp_a);
+    esp_context_wipe(&esp_b);
+    printf("[PASS] Road-Warrior IKEv2 (COOKIE retry + RFC 7296 §2.18 IKE_SA rekey + MOBIKE COOKIE2)\n");
+}
+
 int main(void) {
     run_handshake_suite(ESP_IKE_AEAD_CHACHA20_POLY1305, ESP_IKE_KEM_XWING,
                         "X-Wing + ChaCha20-Poly1305");
@@ -1306,6 +1410,7 @@ int main(void) {
     test_mobike_address_roaming();
     test_rfc9370_ike_intermediate_mlkem768();
     test_ed25519_rfc7427_auth();
+    test_roadwarrior_ike_rekey_cookie_and_cookie2();
     printf("ALL IKEV2 + X-WING TESTS PASSED\n");
     return 0;
 }
