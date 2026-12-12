@@ -275,6 +275,12 @@ typedef struct {
     uint8_t            intermediate_negotiated;
     uint8_t            pending_int_key_update;
     uint8_t            pending_int_ss[32];
+    uint8_t            pending_ike_rekey_update;
+    uint8_t            pending_rekey_ss[32];
+    uint8_t            pending_rekey_ni[ESP_IKE_NONCE_SIZE];
+    uint8_t            pending_rekey_nr[ESP_IKE_NONCE_SIZE];
+    uint64_t           pending_rekey_spi_i;
+    uint64_t           pending_rekey_spi_r;
     uint8_t            int_auth_i[32];  /**< RFC 9242 §3.3.2 IntAuth for Initiator's IKE_INTERMEDIATE. */
     uint8_t            int_auth_r[32];  /**< RFC 9242 §3.3.2 IntAuth for Responder's IKE_INTERMEDIATE. */
     esp_ike_id_type_t  id_type;

@@ -276,7 +276,8 @@ static esp_err_t aesni_gcm_encrypt(const uint8_t key[32], const uint8_t nonce[12
                                    const uint8_t *aad, size_t aad_len,
                                    uint8_t *buf, size_t len, uint8_t tag[16])
 {
-    if (key == NULL || nonce == NULL || tag == NULL || (len > 0u && buf == NULL)) {
+    if (key == NULL || nonce == NULL || tag == NULL ||
+        (len > 0u && buf == NULL) || (aad_len > 0u && aad == NULL)) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -297,7 +298,8 @@ static esp_err_t aesni_gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12
                                    const uint8_t *aad, size_t aad_len,
                                    uint8_t *buf, size_t len, const uint8_t tag[16])
 {
-    if (key == NULL || nonce == NULL || tag == NULL || (len > 0u && buf == NULL)) {
+    if (key == NULL || nonce == NULL || tag == NULL ||
+        (len > 0u && buf == NULL) || (aad_len > 0u && aad == NULL)) {
         return ESP_ERR_INVALID_ARG;
     }
 

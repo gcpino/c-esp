@@ -37,6 +37,9 @@ esp_ike_err_t esp_ike_init(esp_ike_ctx_t *ike, esp_context_t *esp, const esp_ike
     if (cfg->addke1 != ESP_IKE_KEM_NONE && !ikev2_kem_is_supported(cfg->addke1)) {
         return ESP_IKE_ERR_UNSUPPORTED;
     }
+    if (cfg->max_frag_size != 0u && cfg->max_frag_size < ESP_IKE_MIN_FRAG_SIZE) {
+        return ESP_IKE_ERR_INVALID_ARG;
+    }
 
     esp_secure_zero(ike, sizeof(*ike));
     ike->esp                   = esp;
@@ -55,9 +58,6 @@ esp_ike_err_t esp_ike_init(esp_ike_ctx_t *ike, esp_context_t *esp, const esp_ike
     ike->local_ts              = ikev2_normalize_ts(&cfg->local_ts);
     ike->remote_ts             = ikev2_normalize_ts(&cfg->remote_ts);
     ike->child_lifetime        = cfg->child_lifetime;
-    if (cfg->max_frag_size != 0u && cfg->max_frag_size < ESP_IKE_MIN_FRAG_SIZE) {
-        return ESP_IKE_ERR_INVALID_ARG;
-    }
 
     ike->rekey_overlap_ns      = cfg->rekey_overlap_ns;
     ike->retransmit_base_ns        = cfg->retransmit_base_ns;
@@ -295,7 +295,7 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
         if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_SA) {
             err = ikev2_parse_sa_body(in_buf + off + IKE_PL_HDR_SIZE,
                                 (size_t)pl_len - IKE_PL_HDR_SIZE,
-                                IKE_PROTO_IKE, ike->aead, 1, 1, ike->kem, ike->addke1,
+                                IKE_PROTO_IKE, ike->aead, 1, 1, ike->kem, ike->addke1, 0u,
                                 &ike->selected_proposal_num, NULL);
             if (err != ESP_IKE_OK) {
                 ikev2_emit_unencrypted_notify(ike, ike->spi_i, 0u, (uint8_t)ESP_IKE_EXCH_SA_INIT, 0u,
@@ -344,13 +344,6 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
         return ESP_IKE_ERR_MALFORMED;
     }
 
-    if (ike->auth_method == ESP_IKE_AUTH_PSK) {
-        ikev2_hmac_sha256_update(&ike->auth_i_hmac, in_buf, in_len);
-    } else if (in_len <= sizeof(ike->init_msg_i)) {
-        memcpy(ike->init_msg_i, in_buf, in_len);
-        ike->init_msg_i_len = in_len;
-    }
-
     ct_len      = ikev2_kem_ct_len(ike->kem);
     sa_body_len = ikev2_build_sa_ike_body(sa_body, ike->selected_proposal_num, ike->aead, ike->kem, ike->addke1);
     sa_pl_len   = IKE_PL_HDR_SIZE + sa_body_len;
@@ -382,6 +375,13 @@ static esp_ike_err_t handle_sa_init_req(esp_ike_ctx_t *ike,
         return ESP_IKE_ERR_CRYPTO;
     }
     esp_secure_zero(eseed, sizeof(eseed));
+
+    if (ike->auth_method == ESP_IKE_AUTH_PSK) {
+        ikev2_hmac_sha256_update(&ike->auth_i_hmac, in_buf, in_len);
+    } else if (in_len <= sizeof(ike->init_msg_i)) {
+        memcpy(ike->init_msg_i, in_buf, in_len);
+        ike->init_msg_i_len = in_len;
+    }
 
     ikev2_derive_ike_keys(ike, ss);
     esp_secure_zero(ss, sizeof(ss));
@@ -944,7 +944,7 @@ static esp_ike_err_t handle_sa_init_resp(esp_ike_ctx_t *ike,
         if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_SA) {
             err = ikev2_parse_sa_body(in_buf + off + IKE_PL_HDR_SIZE,
                                 (size_t)pl_len - IKE_PL_HDR_SIZE,
-                                IKE_PROTO_IKE, ike->aead, 1, 1, ike->kem, ike->addke1,
+                                IKE_PROTO_IKE, ike->aead, 1, 1, ike->kem, ike->addke1, 0u,
                                 &ike->selected_proposal_num, NULL);
             if (err != ESP_IKE_OK) {
                 return err;
@@ -1058,6 +1058,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
     size_t idr_body_len, sa_body_len, tsi_len, tsr_len;
     uint8_t inner[512];
     size_t inner_off = 0u;
+    uint32_t auth_msg_id = ike->intermediate_negotiated ? 2u : 1u;
     esp_ike_err_t err;
 
     if (out_buf == NULL) {
@@ -1094,8 +1095,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
         } else if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_AUTH) {
             if (pl_len < IKE_PL_HDR_SIZE + 4u + 32u) {
                 esp_secure_zero(plain, sizeof(plain));
-                ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH,
-                                      ike->intermediate_negotiated ? 2u : 1u,
+                ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, auth_msg_id,
                                       (uint16_t)ESP_IKE_NOTIFY_AUTHENTICATION_FAILED,
                                       NULL, 0u, out_buf, out_cap, out_len);
                 return ESP_IKE_ERR_AUTH_FAILED;
@@ -1107,10 +1107,11 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
             err = ikev2_parse_sa_body(plain + off + IKE_PL_HDR_SIZE,
                                 (size_t)pl_len - IKE_PL_HDR_SIZE,
                                 IKE_PROTO_ESP, ike->aead, 0, 0, ike->kem, ESP_IKE_KEM_NONE,
+                                ike->esp->enable_esn,
                                 &child_prop_num, &peer_spi);
             if (err != ESP_IKE_OK) {
                 esp_secure_zero(plain, sizeof(plain));
-                ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, 1u,
+                ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, auth_msg_id,
                                       (uint16_t)ESP_IKE_NOTIFY_NO_PROPOSAL_CHOSEN,
                                       NULL, 0u, out_buf, out_cap, out_len);
                 return err;
@@ -1124,7 +1125,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
                                 (size_t)pl_len - IKE_PL_HDR_SIZE, &peer_tsi);
             if (err != ESP_IKE_OK) {
                 esp_secure_zero(plain, sizeof(plain));
-                ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, 1u,
+                ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, auth_msg_id,
                                       (uint16_t)ESP_IKE_NOTIFY_TS_UNACCEPTABLE,
                                       NULL, 0u, out_buf, out_cap, out_len);
                 return err;
@@ -1135,7 +1136,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
                                 (size_t)pl_len - IKE_PL_HDR_SIZE, &peer_tsr);
             if (err != ESP_IKE_OK) {
                 esp_secure_zero(plain, sizeof(plain));
-                ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, 1u,
+                ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, auth_msg_id,
                                       (uint16_t)ESP_IKE_NOTIFY_TS_UNACCEPTABLE,
                                       NULL, 0u, out_buf, out_cap, out_len);
                 return err;
@@ -1145,7 +1146,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
             ikev2_parse_notify_body(ike, plain + off + IKE_PL_HDR_SIZE, (size_t)pl_len - IKE_PL_HDR_SIZE);
         } else if ((pl_flags & IKE_PL_FLAG_CRITICAL) != 0u) {
             esp_secure_zero(plain, sizeof(plain));
-            ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, 1u,
+            ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, auth_msg_id,
                                   (uint16_t)ESP_IKE_NOTIFY_UNSUPPORTED_CRITICAL_PAYLOAD,
                                   &pl_type, 1u, out_buf, out_cap, out_len);
             return ESP_IKE_ERR_CRITICAL_PAYLOAD;
@@ -1164,7 +1165,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
     if (idi_body_len != 4u + ike->peer_id_len ||
         !esp_ct_memeq(idi_body + 4u, ike->peer_id, ike->peer_id_len)) {
         esp_secure_zero(plain, sizeof(plain));
-        ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, 1u,
+        ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, auth_msg_id,
                               (uint16_t)ESP_IKE_NOTIFY_AUTHENTICATION_FAILED,
                               NULL, 0u, out_buf, out_cap, out_len);
         return ESP_IKE_ERR_AUTH_FAILED;
@@ -1173,8 +1174,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
     if (!ikev2_verify_peer_auth_data(ike, 1, idi_body, idi_body_len,
                                      peer_auth_method, peer_auth, peer_auth_len)) {
         esp_secure_zero(plain, sizeof(plain));
-        ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH,
-                              ike->intermediate_negotiated ? 2u : 1u,
+        ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, auth_msg_id,
                               (uint16_t)ESP_IKE_NOTIFY_AUTHENTICATION_FAILED,
                               NULL, 0u, out_buf, out_cap, out_len);
         return ESP_IKE_ERR_AUTH_FAILED;
@@ -1184,7 +1184,7 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
     /* RFC 7296 §2.9 Traffic Selector Narrowing */
     if (esp_ike_ts_narrow(&peer_tsi, &ike->remote_ts, &narrowed_tsi) != ESP_IKE_OK ||
         esp_ike_ts_narrow(&peer_tsr, &ike->local_ts,  &narrowed_tsr) != ESP_IKE_OK) {
-        ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, 1u,
+        ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_AUTH, auth_msg_id,
                               (uint16_t)ESP_IKE_NOTIFY_TS_UNACCEPTABLE,
                               NULL, 0u, out_buf, out_cap, out_len);
         return ESP_IKE_ERR_TS_UNACCEPTABLE;
@@ -1254,12 +1254,9 @@ static esp_ike_err_t handle_auth_req(esp_ike_ctx_t *ike,
                                                 (uint16_t)ESP_IKE_NOTIFY_MOBIKE_SUPPORTED, NULL, 0u);
     }
 
-    {
-        uint32_t auth_msg_id = ike->intermediate_negotiated ? 2u : 1u;
-        err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_AUTH, IKE_FLAG_RESPONSE,
-                               auth_msg_id, (uint8_t)ESP_IKE_PAYLOAD_IDR,
-                               inner, inner_off, out_buf, out_cap, out_len);
-    }
+    err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_AUTH, IKE_FLAG_RESPONSE,
+                           auth_msg_id, (uint8_t)ESP_IKE_PAYLOAD_IDR,
+                           inner, inner_off, out_buf, out_cap, out_len);
 
     esp_secure_zero(inner, sizeof(inner));
     esp_secure_zero(auth_r, sizeof(auth_r));
@@ -1342,6 +1339,7 @@ static esp_ike_err_t handle_auth_resp(esp_ike_ctx_t *ike,
             err = ikev2_parse_sa_body(plain + off + IKE_PL_HDR_SIZE,
                                 (size_t)pl_len - IKE_PL_HDR_SIZE,
                                 IKE_PROTO_ESP, ike->aead, 0, 0, ike->kem, ESP_IKE_KEM_NONE,
+                                ike->esp->enable_esn,
                                 NULL, &peer_spi);
             if (err != ESP_IKE_OK) {
                 esp_secure_zero(plain, sizeof(plain));
@@ -1450,7 +1448,7 @@ esp_ike_err_t esp_ike_rekey_child_sa(esp_ike_ctx_t *ike,
     if (ike == NULL || out_buf == NULL || out_len == NULL) {
         return ESP_IKE_ERR_INVALID_ARG;
     }
-    if (ike->state != ESP_IKE_STATE_ESTABLISHED) {
+    if (ike->state != ESP_IKE_STATE_ESTABLISHED || ike->awaiting_reply) {
         return ESP_IKE_ERR_INVALID_STATE;
     }
 
@@ -1674,6 +1672,7 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
                 err = ikev2_parse_sa_body(plain + off + IKE_PL_HDR_SIZE,
                                     (size_t)pl_len - IKE_PL_HDR_SIZE,
                                     IKE_PROTO_ESP, ike->aead, 0, 1, ike->kem, ESP_IKE_KEM_NONE,
+                                    ike->esp->enable_esn,
                                     &prop_num, &peer_spi);
                 if (err != ESP_IKE_OK) {
                     esp_secure_zero(plain, sizeof(ike->scratch));
@@ -1787,14 +1786,30 @@ static esp_ike_err_t handle_create_child_req(esp_ike_ctx_t *ike,
             esp_secure_zero(ss, sizeof(ss));
             return err;
         }
-        /* RFC 7296 §2.18: switch to new IKE SA keys & SPIs AFTER encrypting reply under old keys */
-        ikev2_rekey_ike_keys(ike, ss, peer_nonce, local_nonce, peer_ike_spi, new_spi_r);
+        err = ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+        if (err != ESP_IKE_OK) {
+            esp_secure_zero(ss, sizeof(ss));
+            return err;
+        }
+        /* RFC 7296 §2.18: switch to new IKE SA keys & SPIs AFTER encrypting reply under old keys.
+         * If response is fragmented (RFC 7383), defer switch until final SKF fragment is emitted
+         * in esp_ike_next_fragment(). */
+        if (ike->tx_frag_next != 0u) {
+            memcpy(ike->pending_rekey_ss, ss, 32u);
+            memcpy(ike->pending_rekey_ni, peer_nonce, ESP_IKE_NONCE_SIZE);
+            memcpy(ike->pending_rekey_nr, local_nonce, ESP_IKE_NONCE_SIZE);
+            ike->pending_rekey_spi_i      = peer_ike_spi;
+            ike->pending_rekey_spi_r      = new_spi_r;
+            ike->pending_ike_rekey_update = 1u;
+        } else {
+            ikev2_rekey_ike_keys(ike, ss, peer_nonce, local_nonce, peer_ike_spi, new_spi_r);
+            ike->role = ESP_IKE_ROLE_RESPONDER;
+        }
         esp_secure_zero(ss, sizeof(ss));
-        ike->role            = ESP_IKE_ROLE_RESPONDER;
         ike->last_rx_ns      = now_ns;
         ike->ike_rekey_count += 1u;
         *out_event           = ESP_IKE_EVENT_IKE_REKEYED;
-        return ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+        return ESP_IKE_OK;
     }
 
     if (got_tsi && got_tsr) {
@@ -1939,6 +1954,7 @@ static esp_ike_err_t handle_create_child_resp(esp_ike_ctx_t *ike,
                 err = ikev2_parse_sa_body(plain + off + IKE_PL_HDR_SIZE,
                                     (size_t)pl_len - IKE_PL_HDR_SIZE,
                                     IKE_PROTO_ESP, ike->aead, 0, 1, ike->kem, ESP_IKE_KEM_NONE,
+                                    ike->esp->enable_esn,
                                     NULL, &peer_spi);
             }
             if (err != ESP_IKE_OK) {
@@ -2138,6 +2154,10 @@ static esp_ike_err_t handle_informational(esp_ike_ctx_t *ike,
     uint8_t pl_type = 0u;
     esp_ike_err_t err;
 
+    if (!is_resp && msg_id < ike->next_rx_msg_id) {
+        return ESP_IKE_ERR_BAD_MSG_ID;
+    }
+
     err = ikev2_open_sk_message(ike, in_buf, in_len, &pl_type, plain, sizeof(plain), &plain_len);
     if (err != ESP_IKE_OK) {
         esp_secure_zero(plain, sizeof(plain));
@@ -2287,17 +2307,47 @@ static esp_ike_err_t handle_informational(esp_ike_ctx_t *ike,
         return ESP_IKE_ERR_UNSUPPORTED;
     }
 
-    esp_secure_zero(plain, sizeof(plain));
-
     if (pl_type == (uint8_t)ESP_IKE_PAYLOAD_DELETE) {
-        if (ike->esp != NULL) {
-            esp_context_wipe(ike->esp);
+        uint8_t del_proto;
+        if (plain_len < 8u) {
+            esp_secure_zero(plain, sizeof(plain));
+            return ESP_IKE_ERR_MALFORMED;
         }
-        esp_ike_wipe(ike);
-        *out_event = ESP_IKE_EVENT_CLOSED;
-        return ESP_IKE_OK;
+        del_proto = plain[4];
+        esp_secure_zero(plain, sizeof(plain));
+        if (del_proto == IKE_PROTO_IKE) {
+            if (ike->esp != NULL) {
+                esp_context_wipe(ike->esp);
+            }
+            esp_ike_wipe(ike);
+            *out_event = ESP_IKE_EVENT_CLOSED;
+            return ESP_IKE_OK;
+        }
+        if (del_proto == IKE_PROTO_ESP) {
+            if (!is_resp) {
+                if (out_buf != NULL && out_len != NULL) {
+                    uint8_t flags = (uint8_t)(IKE_FLAG_RESPONSE |
+                                              ((ike->role == ESP_IKE_ROLE_INITIATOR) ? IKE_FLAG_INITIATOR : 0u));
+                    err = ikev2_build_sk_message(ike, (uint8_t)ESP_IKE_EXCH_INFORMATIONAL, flags,
+                                                 msg_id, (uint8_t)ESP_IKE_PAYLOAD_NONE,
+                                                 NULL, 0u, out_buf, out_cap, out_len);
+                    if (err != ESP_IKE_OK) {
+                        return err;
+                    }
+                    err = ikev2_natt_prepend_marker(ike, out_buf, out_cap, out_len);
+                    if (err != ESP_IKE_OK) {
+                        return err;
+                    }
+                }
+                ike->last_rx_ns     = now_ns;
+                ike->next_rx_msg_id = msg_id + 1u;
+            }
+            return ESP_IKE_OK;
+        }
+        return ESP_IKE_ERR_UNSUPPORTED;
     }
 
+    esp_secure_zero(plain, sizeof(plain));
     return ESP_IKE_ERR_UNSUPPORTED;
 }
 
@@ -2651,7 +2701,15 @@ esp_ike_err_t esp_ike_recv(esp_ike_ctx_t *ike,
             }
         }
         if (!is_resp && ike->state == ESP_IKE_STATE_REKEY_SENT) {
-            /* RFC 7296 §2.25: simultaneous rekey collision -> reply TEMPORARY_FAILURE */
+            /* RFC 7296 §2.25: simultaneous rekey collision -> authenticate before TEMPORARY_FAILURE */
+            uint8_t dummy_pl = 0u;
+            size_t dummy_len = 0u;
+            esp_ike_err_t verr = ikev2_open_sk_message(ike, in_buf, in_len, &dummy_pl,
+                                                       ike->scratch, sizeof(ike->scratch), &dummy_len);
+            esp_secure_zero(ike->scratch, sizeof(ike->scratch));
+            if (verr != ESP_IKE_OK) {
+                return verr;
+            }
             ikev2_emit_encrypted_notify(ike, (uint8_t)ESP_IKE_EXCH_CREATE_CHILD_SA, msg_id,
                                         (uint16_t)ESP_IKE_NOTIFY_TEMPORARY_FAILURE,
                                         NULL, 0u, out_buf, out_cap, out_len);

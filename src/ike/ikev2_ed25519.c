@@ -178,7 +178,7 @@ static void gf_car(gf o) {
 }
 
 static void gf_sel(gf p, gf q, int b) {
-    uint64_t mask = (uint64_t)(0LL - (int64_t)b);
+    uint64_t mask = 0ULL - (uint64_t)xw_ct_barrier_u32((uint32_t)b & 1u);
     for (int i = 0; i < 16; ++i) {
         uint64_t up = (uint64_t)p[i];
         uint64_t uq = (uint64_t)q[i];

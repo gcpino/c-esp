@@ -129,6 +129,7 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
                                    int require_prf,
                                    int require_ke, esp_ike_kem_t expected_kem,
                                    esp_ike_kem_t expected_addke1,
+                                   uint8_t expected_esn,
                                    uint8_t *out_prop_num, uint32_t *out_spi) {
     size_t off = 0u;
 
@@ -139,6 +140,7 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
         uint8_t t_idx;
         int ok_encr = 0, ok_prf = !require_prf, ok_ke = !require_ke;
         int ok_addke1 = (expected_addke1 == ESP_IKE_KEM_NONE);
+        int ok_esn = (expected_proto != IKE_PROTO_ESP);
         uint32_t spi = 0u;
 
         if (off + 8u > body_len) {
@@ -192,12 +194,16 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
                        expected_addke1 != ESP_IKE_KEM_NONE &&
                        t_id == (uint16_t)expected_addke1) {
                 ok_addke1 = 1;
+            } else if (t_type == IKE_TRANS_ESN &&
+                       expected_proto == IKE_PROTO_ESP &&
+                       t_id == (uint16_t)(expected_esn ? 1u : 0u)) {
+                ok_esn = 1;
             }
 
             t_off += (size_t)t_len;
         }
 
-        if (proto == expected_proto && ok_encr && ok_prf && ok_ke && ok_addke1) {
+        if (proto == expected_proto && ok_encr && ok_prf && ok_ke && ok_addke1 && ok_esn) {
             if (expected_proto == IKE_PROTO_ESP && spi_size != 4u) {
                 return ESP_IKE_ERR_MALFORMED;
             }
@@ -772,6 +778,18 @@ esp_ike_err_t esp_ike_next_fragment(esp_ike_ctx_t *ike,
             ikev2_update_ike_keys_intermediate(ike, ike->pending_int_ss);
             esp_secure_zero(ike->pending_int_ss, sizeof(ike->pending_int_ss));
             ike->pending_int_key_update = 0u;
+        }
+        if (ike->pending_ike_rekey_update) {
+            ikev2_rekey_ike_keys(ike, ike->pending_rekey_ss,
+                                 ike->pending_rekey_ni, ike->pending_rekey_nr,
+                                 ike->pending_rekey_spi_i, ike->pending_rekey_spi_r);
+            ike->role = ESP_IKE_ROLE_RESPONDER;
+            esp_secure_zero(ike->pending_rekey_ss, sizeof(ike->pending_rekey_ss));
+            esp_secure_zero(ike->pending_rekey_ni, sizeof(ike->pending_rekey_ni));
+            esp_secure_zero(ike->pending_rekey_nr, sizeof(ike->pending_rekey_nr));
+            ike->pending_rekey_spi_i      = 0u;
+            ike->pending_rekey_spi_r      = 0u;
+            ike->pending_ike_rekey_update = 0u;
         }
         /* Keep tx_frag_plain while an in-flight request or cached response may need retransmission. */
         if (!ike->tx_req_fragmented && !ike->last_resp_fragmented) {

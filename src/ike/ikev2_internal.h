@@ -147,6 +147,7 @@ esp_ike_err_t ikev2_parse_sa_body(const uint8_t *body, size_t body_len,
                                   int expect_prf,
                                   int expect_ke, esp_ike_kem_t expected_kem,
                                   esp_ike_kem_t expected_addke1,
+                                  uint8_t expected_esn,
                                   uint8_t *out_proposal_num,
                                   uint32_t *out_spi);
 esp_ike_err_t ikev2_parse_sa_ike_rekey_body(const uint8_t *body, size_t body_len,
