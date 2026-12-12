@@ -173,3 +173,26 @@ jobs:
             sudo journalctl -u strongswan --no-pager -n 120 || true
             exit 1
           fi
+
+  linux-tun-netns:
+    name: Gate 8 — Live Linux TUN + ip netns Post-Quantum IPsec Tunnel (ping + iperf3 + live X-Wing rekey)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install iproute2, iputils-ping, and iperf3
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3
+
+      - name: Build cesp_tunnel and verify freestanding libraries
+        run: |
+          make tunnel symbol-check
+
+      - name: Run live ip netns TUN tunnel (X-Wing + ChaCha20-Poly1305 + ping + iperf3 + live PQ-PFS rekey)
+        run: |
+          chmod +x scripts/netns_tunnel_test.sh
+          sudo bash scripts/netns_tunnel_test.sh ./build/cesp_tunnel

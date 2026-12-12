@@ -56,7 +56,7 @@ ifneq ($(wildcard tests/test_ikev2.c),)
     TESTS += $(BUILD_DIR)/test_ikev2$(EXE)
 endif
 
-.PHONY: all test symbol-check ct-check pcap benchmark fuzz clean
+.PHONY: all tunnel test symbol-check ct-check pcap benchmark fuzz clean
 
 all: $(LIB_A) $(IKE_LIB_A) $(EXAMPLES)
 
@@ -85,6 +85,11 @@ $(BUILD_DIR)/linux_udp_tun$(EXE): examples/linux_udp_tun.c $(LIB_A) | $(BUILD_DI
 	$(CC) $(CFLAGS) $< $(LIB_A) $(UDP_LIBS) -o $@
 
 $(BUILD_DIR)/ikev2_pq_demo$(EXE): examples/ikev2_pq_demo.c $(IKE_LIB_A) $(LIB_A) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(XWING_INC) $< $(IKE_LIB_A) $(LIB_A) -o $@
+
+tunnel: $(BUILD_DIR)/cesp_tunnel$(EXE)
+
+$(BUILD_DIR)/cesp_tunnel$(EXE): examples/cesp_tunnel.c $(IKE_LIB_A) $(LIB_A) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(XWING_INC) $< $(IKE_LIB_A) $(LIB_A) -o $@
 
 $(BUILD_DIR)/test_ikev2$(EXE): tests/test_ikev2.c $(IKE_LIB_A) $(LIB_A) | $(BUILD_DIR)
